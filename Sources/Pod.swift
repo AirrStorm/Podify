@@ -194,35 +194,54 @@ let bodies: [(String, Color)] = [("Silver", Color(white: 0.84)), ("Black", Color
     }
 }
 
+func shade(_ top: Color, _ bottom: Color) -> LinearGradient { LinearGradient(colors: [top, bottom], startPoint: .top, endPoint: .bottom) }
+let gloss = shade(Color(red: 0.42, green: 0.74, blue: 0.98), Color(red: 0.05, green: 0.38, blue: 0.85))
+func clock(_ ms: Double) -> String { String(format: "%d:%02d", Int(ms) / 60000, Int(ms) / 1000 % 60) }
+
 struct PodView: View {
     @StateObject private var model = Model()
     @AppStorage("body") private var body_ = 0
     @AppStorage("darkWheel") private var darkWheel = false
     @AppStorage("client") private var client = ""
     @State private var picked: PhotosPickerItem?
+    @State private var picking = false
     private let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
 
     var body: some View {
-        VStack(spacing: 28) {
-            screen.frame(height: 330).background(.white).foregroundStyle(.black)
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-                .overlay(RoundedRectangle(cornerRadius: 14).stroke(.black, lineWidth: 5))
+        VStack(spacing: 0) {
+            screen
+                .frame(maxWidth: 350).frame(height: 290)
+                .background(.white).foregroundStyle(.black)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(shade(.white.opacity(0.18), .clear).frame(height: 90).frame(maxHeight: .infinity, alignment: .top).allowsHitTesting(false))
+                .padding(7)
+                .background(Color.black, in: RoundedRectangle(cornerRadius: 14))
+                .shadow(color: .black.opacity(0.35), radius: 4, y: 2)
+            Spacer()
             Wheel(model: model, dark: darkWheel)
-            HStack(spacing: 24) {
-                Button("Colour") { body_ = (body_ + 1) % bodies.count }
-                Button("Wheel") { darkWheel.toggle() }
-                PhotosPicker("Photo", selection: $picked, matching: .images)
-                Button("No photo") { model.photo = nil; try? FileManager.default.removeItem(at: Model.photoURL) }
-            }.font(.footnote.bold()).padding(8).background(.thinMaterial, in: Capsule())
+            Spacer()
+            Menu {
+                Picker("Case colour", selection: $body_) {
+                    ForEach(bodies.indices, id: \.self) { Text(bodies[$0].0).tag($0) }
+                }.pickerStyle(.menu)
+                Toggle("Black wheel", isOn: $darkWheel)
+                Button("Choose photo") { picking = true }
+                Button("Remove photo") { model.photo = nil; try? FileManager.default.removeItem(at: Model.photoURL) }
+            } label: {
+                Image(systemName: "paintpalette.fill").font(.title3).padding(10).background(.thinMaterial, in: Circle())
+            }
         }
-        .padding(20)
+        .padding(.horizontal, 14).padding(.vertical, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             ZStack {
                 bodies[body_ % bodies.count].1
                 if let photo = model.photo { Image(uiImage: photo).resizable().scaledToFill() }
+                LinearGradient(colors: [.white.opacity(0.35), .clear, .black.opacity(0.3)], startPoint: .topLeading, endPoint: .bottomTrailing)
             }.ignoresSafeArea()
         }
+        .photosPicker(isPresented: $picking, selection: $picked, matching: .images)
+        .onAppear { UIDevice.current.isBatteryMonitoringEnabled = true }
         .onReceive(timer) { _ in Task { await model.refresh() } }
         .onChange(of: picked) {
             Task {
@@ -245,25 +264,50 @@ struct PodView: View {
             }.padding()
         } else if let s = model.stack.last {
             VStack(spacing: 0) {
-                Text(model.message.isEmpty ? s.title : model.message).font(.footnote.bold()).lineLimit(2)
-                    .frame(maxWidth: .infinity).padding(6).background(Color(white: 0.85))
+                status(s.title)
                 switch s.kind {
-                case .list: list(s)
+                case .list:
+                    if model.stack.count == 1 {
+                        HStack(spacing: 0) {
+                            list(s).frame(width: 175)
+                            art(model.track.art, 175).frame(maxHeight: .infinity).background(.black).clipped()
+                                .shadow(color: .black.opacity(0.5), radius: 5)
+                        }
+                    } else { list(s) }
                 case .flow: flow(s)
                 case .now: now
                 }
             }
         }
     }
+    private func status(_ title: String) -> some View {
+        let level = UIDevice.current.batteryLevel
+        return HStack {
+            Image(systemName: model.track.playing ? "play.fill" : "pause.fill").foregroundStyle(.blue)
+            Spacer()
+            Text(model.message.isEmpty ? title : model.message).lineLimit(2).multilineTextAlignment(.center)
+            Spacer()
+            Image(systemName: level > 0.6 ? "battery.100percent" : level > 0.3 ? "battery.50percent" : "battery.25percent").foregroundStyle(.green)
+        }
+        .font(.footnote.bold()).padding(.horizontal, 8).frame(minHeight: 28)
+        .background(shade(.white, Color(white: 0.72)))
+        .overlay(alignment: .bottom) { Color.gray.frame(height: 1) }
+    }
     private func list(_ s: Screen) -> some View {
         ScrollViewReader { proxy in
-            ScrollView {
+            ScrollView(showsIndicators: false) {
                 LazyVStack(spacing: 0) {
                     ForEach(s.rows.indices, id: \.self) { n in
-                        Text(s.rows[n].title).font(.body.bold()).lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                            .background(n == s.index ? Color.blue : .clear)
-                            .foregroundStyle(n == s.index ? .white : .black).id(n)
+                        let on = n == s.index
+                        HStack {
+                            Text(s.rows[n].title).lineLimit(1)
+                            Spacer()
+                            if on { Image(systemName: "chevron.right") }
+                        }
+                        .font(.system(size: 16, weight: .bold)).padding(.horizontal, 8).frame(height: 32)
+                        .foregroundStyle(on ? Color.white : Color.black)
+                        .background { if on { gloss } }
+                        .id(n)
                     }
                 }
             }
@@ -272,29 +316,52 @@ struct PodView: View {
         }.id(s.title)
     }
     private func art(_ url: String?, _ size: CGFloat) -> some View {
-        AsyncImage(url: URL(string: url ?? "")) { $0.resizable() } placeholder: { Color.gray.opacity(0.3) }.frame(width: size, height: size)
+        AsyncImage(url: URL(string: url ?? "")) { $0.resizable() } placeholder: {
+            ZStack { shade(Color(white: 0.8), Color(white: 0.55)); Image(systemName: "music.note").font(.largeTitle).foregroundStyle(.white) }
+        }.frame(width: size, height: size)
+    }
+    private func mirrored(_ url: String?, _ size: CGFloat) -> some View {
+        VStack(spacing: 2) {
+            art(url, size)
+            art(url, size).scaleEffect(x: 1, y: -1)
+                .mask(shade(.black.opacity(0.4), .clear))
+                .frame(height: size * 0.3, alignment: .top).clipped()
+        }
     }
     private func flow(_ s: Screen) -> some View {
-        VStack {
+        VStack(spacing: 4) {
             ZStack {
                 ForEach(max(0, s.index - 3)...min(s.rows.count - 1, s.index + 3), id: \.self) { n in
                     let d = n - s.index
-                    art(s.rows[n].art, 160)
-                        .rotation3DEffect(.degrees(d == 0 ? 0 : d > 0 ? -60 : 60), axis: (x: 0, y: 1, z: 0))
-                        .offset(x: CGFloat(d) * 40 + CGFloat(d.signum()) * 75)
+                    mirrored(s.rows[n].art, 140)
+                        .rotation3DEffect(.degrees(d == 0 ? 0 : d > 0 ? -62 : 62), axis: (x: 0, y: 1, z: 0))
+                        .offset(x: CGFloat(d) * 32 + CGFloat(d.signum()) * 72)
                         .zIndex(Double(-abs(d)))
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity).clipped().animation(.snappy, value: s.index)
-            Text(s.rows[s.index].title).font(.headline).lineLimit(1).padding()
+            Text(s.rows[s.index].title).font(.headline).lineLimit(1).padding([.horizontal, .bottom], 10)
         }.background(.black).foregroundStyle(.white)
     }
     private var now: some View {
-        VStack(spacing: 8) {
-            art(model.track.art, 160)
-            Text(model.track.name).font(.headline).lineLimit(1)
-            Text(model.track.artist).font(.subheadline).lineLimit(1)
-            ProgressView(value: min(model.track.position, model.track.duration), total: model.track.duration)
-        }.padding().frame(maxHeight: .infinity)
+        let t = model.track
+        let fraction = min(1, max(0, t.position / max(1, t.duration)))
+        return VStack(spacing: 10) {
+            HStack(spacing: 14) {
+                mirrored(t.art, 130).rotation3DEffect(.degrees(14), axis: (x: 0, y: 1, z: 0))
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(t.name).font(.headline).lineLimit(3)
+                    Text(t.artist).font(.subheadline.bold()).foregroundStyle(.gray).lineLimit(2)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxHeight: .infinity)
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    shade(Color(white: 0.75), .white)
+                    gloss.frame(width: g.size.width * fraction)
+                }.clipShape(Capsule()).overlay(Capsule().stroke(.gray))
+            }.frame(height: 12)
+            HStack { Text(clock(t.position)); Spacer(); Text("-" + clock(max(0, t.duration - t.position))) }
+                .font(.caption.bold()).monospacedDigit()
+        }.padding(12)
     }
 }
 
@@ -305,29 +372,34 @@ struct Wheel: View {
     @State private var travelled = 0.0
     @State private var pending = 0.0
     @State private var started = Date()
+    private let size = 290.0
 
     var body: some View {
         ZStack {
-            Circle().fill(dark ? Color(white: 0.17) : .white)
-            Text("MENU").offset(y: -108)
-            Image(systemName: "forward.end.alt.fill").offset(x: 108)
-            Image(systemName: "backward.end.alt.fill").offset(x: -108)
-            Image(systemName: "playpause.fill").offset(y: 108)
-            Circle().fill(Color(white: dark ? 0.3 : 0.86)).frame(width: 100, height: 100)
+            Circle().fill(dark ? shade(Color(white: 0.2), Color(white: 0.1)) : shade(.white, Color(white: 0.9)))
+                .shadow(color: .black.opacity(0.3), radius: 3, y: 2)
+            Text("MENU").offset(y: -112)
+            Image(systemName: "forward.end.alt.fill").offset(x: 112)
+            Image(systemName: "backward.end.alt.fill").offset(x: -112)
+            Image(systemName: "playpause.fill").offset(y: 112)
+            Circle().fill(dark ? shade(Color(white: 0.12), Color(white: 0.3)) : shade(Color(white: 0.76), Color(white: 0.93)))
+                .overlay(Circle().stroke(.black.opacity(0.25), lineWidth: 1))
+                .frame(width: 112, height: 112)
         }
-        .font(.headline).foregroundStyle(.gray)
-        .frame(width: 270, height: 270)
+        .font(.system(size: 17, weight: .heavy))
+        .foregroundStyle(dark ? Color(white: 0.75) : Color(white: 0.55))
+        .frame(width: size, height: size)
         .contentShape(Circle())
         .gesture(DragGesture(minimumDistance: 0)
             .onChanged { v in
-                let x = v.location.x - 135, y = v.location.y - 135
-                let angle = atan2(y, x) * 180 / .pi
+                let c = size / 2
+                let angle = atan2(v.location.y - c, v.location.x - c) * 180 / .pi
                 guard let previous = last else { last = angle; travelled = 0; pending = 0; started = Date(); return }
                 var delta = angle - previous
                 if delta > 180 { delta -= 360 }
                 if delta < -180 { delta += 360 }
                 last = angle
-                if hypot(v.startLocation.x - 135, v.startLocation.y - 135) < 50 { return }
+                if hypot(v.startLocation.x - c, v.startLocation.y - c) < 56 { return }
                 travelled += abs(delta); pending += delta
                 while abs(pending) >= 20 {
                     let step = pending > 0 ? 1 : -1
@@ -338,9 +410,9 @@ struct Wheel: View {
             .onEnded { v in
                 last = nil
                 if travelled >= 10 { Task { await model.seek() }; return }
-                if Date().timeIntervalSince(started) > 0.6 && v.location.y < 80 { model.stack = [model.home()]; return }
-                let x = v.location.x - 135, y = v.location.y - 135
-                let button = hypot(x, y) < 50 ? "mid" : abs(x) > abs(y) ? (x > 0 ? "next" : "prev") : (y < 0 ? "menu" : "play")
+                let x = v.location.x - size / 2, y = v.location.y - size / 2
+                let button = hypot(x, y) < 56 ? "mid" : abs(x) > abs(y) ? (x > 0 ? "next" : "prev") : (y < 0 ? "menu" : "play")
+                if button == "menu" && Date().timeIntervalSince(started) > 0.6 { model.stack = [model.home()]; return }
                 Task { await model.press(button) }
             })
     }
