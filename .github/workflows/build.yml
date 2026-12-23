@@ -1,0 +1,15 @@
+name: Build IPA
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen && xcodegen
+      - run: xcodebuild -project Pod.xcodeproj -scheme Pod -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - run: mkdir Payload && cp -r build/Build/Products/Release-iphoneos/Pod.app Payload/ && zip -r Pod.ipa Payload
+      - run: gh release create "v${{ github.run_number }}" Pod.ipa --title "Pod ${{ github.run_number }}" --notes "New build" --latest
+        env:
+          GH_TOKEN: ${{ github.token }}
