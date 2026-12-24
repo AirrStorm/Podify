@@ -174,7 +174,7 @@ struct NeedSpotify: Error {}
         if let k = known.first(where: { path.hasPrefix($0.0) }) { flash(k.1, k.2) }
     }
     func centreClick() {
-        if stack.last?.kind == .brick { serve += 1; return }
+        if stack.last?.kind == .brick { brick.serve += 1; return }
         if let waiting = click {
             waiting.cancel(); click = nil
             showNow(); flash("Now Playing", "music.note")
@@ -250,8 +250,7 @@ struct NeedSpotify: Error {}
     @Published var repeating = false
     @Published var customising = false
     @Published var searching = false
-    @Published var paddle = 0.5
-    @Published var serve = 0
+    let brick = BrickInput()
     func playPause() async { await command(track.playing ? "pause" : "play") }
     func search(_ words: String) async {
         let q = words.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
@@ -374,7 +373,7 @@ struct NeedSpotify: Error {}
             Row(title: "Liked Songs") { await self.liked() },
             Row(title: "Albums") { await self.albums() },
             Row(title: "Search") { self.searching = true },
-            Row(title: "Brick") { self.paddle = 0.5; self.push(Screen(title: "Brick", kind: .brick)) },
+            Row(title: "Brick") { self.brick.paddle = 0.5; self.push(Screen(title: "Brick", kind: .brick)) },
             Row(title: "Doom") { self.push(Screen(title: "Doom", kind: .doom)) },
             Row(title: "Customise") { self.customising = true },
             Row(title: "Shuffle") {
@@ -392,7 +391,7 @@ struct NeedSpotify: Error {}
     // MARK: Wheel
     func scroll(_ step: Int) {
         let top = stack.count - 1
-        if stack[top].kind == .brick { paddle = min(0.9, max(0.1, paddle + Double(step) * 0.09)); return }
+        if stack[top].kind == .brick { brick.move(Double(step) * 0.09); return }
         if stack[top].kind == .now {
             track.position = min(track.duration, max(0, track.live + Double(step) * 5000)); track.stamp = Date()
             return
@@ -523,7 +522,7 @@ struct PodView: View {
                     } else { list(s) }
                 case .flow: flow(s)
                 case .now: now
-                case .brick: Brick(model: model)
+                case .brick: Brick(input: model.brick)
                 case .doom: DoomView()
                 }
             }
@@ -706,10 +705,10 @@ struct Wheel: View {
             Circle().fill(centre.map { shade($0, $0) } ?? (dark ? shade(Color(white: 0.12), Color(white: 0.3)) : shade(Color(white: 0.76), Color(white: 0.93))))
                 .overlay(Circle().stroke(.black.opacity(0.25), lineWidth: 1))
                 .frame(width: 112, height: 112)
-            if down == "mid" { Circle().fill(.black.opacity(0.18)).frame(width: 112, height: 112) }
+            if down == "mid" { Circle().fill(.black.opacity(0.1)).frame(width: 112, height: 112) }
             else if !down.isEmpty {
                 Wedge(angle: down == "menu" ? -90 : down == "next" ? 0 : down == "play" ? 90 : 180)
-                    .fill(RadialGradient(colors: [.gray.opacity(0.1), .gray.opacity(0.45)], center: .center, startRadius: 56, endRadius: 145))
+                    .fill(RadialGradient(colors: [.clear, .gray.opacity(0.28)], center: .center, startRadius: 80, endRadius: 145))
             }
         }
         .font(.system(size: 17, weight: .heavy))
@@ -735,6 +734,7 @@ struct Wheel: View {
                     last = angle; travelled = 0; pending = 0; started = Date()
                     let x = v.location.x - c, y = v.location.y - c
                     down = hypot(x, y) < 56 ? "mid" : abs(x) > abs(y) ? (x > 0 ? "next" : "prev") : (y < 0 ? "menu" : "play")
+                    if model.stack.last?.kind == .brick { model.brick.direction = down == "next" ? 1 : down == "prev" ? -1 : 0 }
                     return
                 }
                 var delta = angle - previous
@@ -743,7 +743,7 @@ struct Wheel: View {
                 last = angle
                 if hypot(v.startLocation.x - c, v.startLocation.y - c) < 56 { return }
                 travelled += abs(delta); pending += delta
-                if travelled >= 10 { down = "" }
+                if travelled >= 10 { down = ""; model.brick.direction = 0 }
                 while abs(pending) >= 20 {
                     let step = pending > 0 ? 1 : -1
                     pending -= Double(step) * 20
@@ -753,13 +753,14 @@ struct Wheel: View {
                 }
             }
             .onEnded { v in
-                last = nil; down = ""
+                last = nil; down = ""; model.brick.direction = 0
                 if !held.isEmpty { held.forEach(releaseDoomKey); held = []; return }
                 if travelled >= 10 { Task { await model.seek() }; return }
                 let x = v.location.x - size / 2, y = v.location.y - size / 2
                 let button = hypot(x, y) < 56 ? "mid" : abs(x) > abs(y) ? (x > 0 ? "next" : "prev") : (y < 0 ? "menu" : "play")
                 if button == "mid" && Date().timeIntervalSince(started) > 0.5 { model.hold(); return }
                 if button == "menu" && Date().timeIntervalSince(started) > 0.6 { model.stack = [model.home()]; return }
+                if model.stack.last?.kind == .brick && (button == "next" || button == "prev") { return }
                 Task { await model.press(button) }
             })
     }
@@ -840,18 +841,32 @@ struct Customise: View {
     }
 }
 
+final class BrickInput {
+    var paddle = 0.5, direction = 0.0, serve = 0
+    func move(_ amount: Double) { paddle = min(0.9, max(0.1, paddle + amount)) }
+}
+
 struct Brick: View {
-    @ObservedObject var model: Model
-    @State private var ball = CGPoint(x: 0.5, y: 0.85)
+    let input: BrickInput
+    @State private var paddle = 0.5
+    @State private var ball = CGPoint(x: 0.5, y: 0.88)
     @State private var speed = CGVector.zero
     @State private var bricks = Set(0..<32)
-    private let timer = Timer.publish(every: 1.0 / 60, on: .main, in: .common).autoconnect()
+    @State private var served = 0
+    @State private var timer = Timer.publish(every: 1.0 / 60, on: .main, in: .common).autoconnect()
     private func rect(_ i: Int) -> CGRect { CGRect(x: Double(i % 8) / 8, y: 0.08 + Double(i / 8) * 0.07, width: 0.115, height: 0.055) }
 
     var body: some View {
-        GeometryReader { area in board.gesture(DragGesture(minimumDistance: 0)
-            .onChanged { model.paddle = min(0.9, max(0.1, $0.location.x / area.size.width)) }
-            .onEnded { if abs($0.translation.width) < 10 { model.serve += 1 } }) }
+        GeometryReader { area in
+            board
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0)
+                    .onChanged { input.paddle = min(0.9, max(0.1, $0.location.x / area.size.width)) }
+                    .onEnded { if abs($0.translation.width) < 10 { input.serve += 1 } })
+        }
+        .onAppear { served = input.serve }
+        .onDisappear { input.direction = 0 }
+        .onReceive(timer) { _ in step() }
     }
     private var board: some View {
         Canvas { g, size in
@@ -859,28 +874,38 @@ struct Brick: View {
                 let r = rect(i)
                 g.fill(Path(CGRect(x: r.minX * size.width, y: r.minY * size.height, width: r.width * size.width, height: r.height * size.height)), with: .color([Color.red, .orange, .green, .blue][i / 8]))
             }
-            g.fill(Path(CGRect(x: (model.paddle - 0.1) * size.width, y: 0.92 * size.height, width: 0.2 * size.width, height: 7)), with: .color(.white))
+            g.fill(Path(CGRect(x: (paddle - 0.1) * size.width, y: 0.92 * size.height, width: 0.2 * size.width, height: 7)), with: .color(.white))
             g.fill(Path(ellipseIn: CGRect(x: ball.x * size.width - 5, y: ball.y * size.height - 5, width: 10, height: 10)), with: .color(.white))
         }
         .background(.black)
-        .overlay { if speed == .zero { Text(bricks.isEmpty ? "You win! Tap to play again" : "Tap or press centre to serve").font(.headline).foregroundStyle(.white) } }
-        .onChange(of: model.serve) {
-            guard speed == .zero else { return }
-            if bricks.isEmpty { bricks = Set(0..<32) }
-            speed = CGVector(dx: 0.007, dy: -0.01)
-        }
-        .onReceive(timer) { _ in
-            guard speed != .zero else { ball = CGPoint(x: model.paddle, y: 0.88); return }
-            ball.x += speed.dx; ball.y += speed.dy
-            if ball.x < 0.02 { speed.dx = abs(speed.dx) }
-            if ball.x > 0.98 { speed.dx = -abs(speed.dx) }
-            if ball.y < 0.02 { speed.dy = abs(speed.dy) }
-            if speed.dy > 0 && ball.y > 0.9 && ball.y < 0.94 && abs(ball.x - model.paddle) < 0.12 {
-                speed.dy = -abs(speed.dy); speed.dx = (ball.x - model.paddle) * 0.1
+        .overlay { if speed == .zero { Text(bricks.isEmpty ? "You win! Tap to play again" : "Tap or press centre to serve").font(.headline).foregroundStyle(.white).allowsHitTesting(false) } }
+    }
+    private func step() {
+        if input.direction != 0 { input.move(input.direction * 0.018) }
+        if paddle != input.paddle { paddle = input.paddle }
+        if served != input.serve {
+            served = input.serve
+            if speed == .zero {
+                if bricks.isEmpty { bricks = Set(0..<32) }
+                speed = CGVector(dx: 0.007, dy: -0.01)
             }
-            if let hit = bricks.first(where: { rect($0).contains(ball) }) { bricks.remove(hit); speed.dy = -speed.dy }
-            if ball.y > 1 || bricks.isEmpty { speed = .zero }
         }
+        guard speed != .zero else {
+            let rest = CGPoint(x: paddle, y: 0.88)
+            if ball != rest { ball = rest }
+            return
+        }
+        var next = ball, v = speed
+        next.x += v.dx; next.y += v.dy
+        if next.x < 0.02 { v.dx = abs(v.dx) }
+        if next.x > 0.98 { v.dx = -abs(v.dx) }
+        if next.y < 0.02 { v.dy = abs(v.dy) }
+        if v.dy > 0 && next.y > 0.9 && next.y < 0.94 && abs(next.x - paddle) < 0.12 {
+            v.dy = -abs(v.dy); v.dx = (next.x - paddle) * 0.1
+        }
+        if let hit = bricks.first(where: { rect($0).contains(next) }) { bricks.remove(hit); v.dy = -v.dy }
+        ball = next
+        speed = next.y > 1 || bricks.isEmpty ? .zero : v
     }
 }
 
