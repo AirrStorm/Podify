@@ -13,3 +13,8 @@ curl -sfL -o /tmp/fd.zip https://github.com/freedoom/freedoom/releases/download/
 unzip -q -j -o /tmp/fd.zip '*/freedoom1.wad' -d Doom
 # iOS does not allow system(), which the engine only uses for desktop error boxes
 sed -i.bak -e 's/return system(ZENITY_BINARY.*;/return 0;/' -e 's/system(errorboxpath)/-1/' Sources/Doom/i_system.c && rm Sources/Doom/i_system.c.bak
+# Dim the game behind Doom's menu so the text is readable
+awk '!done && /^[ \t]*M_Drawer \(\)/ {
+  print "    { extern byte *colormaps; extern int viewheight; int i, n = SCREENWIDTH * (gamestate == GS_LEVEL ? viewheight : SCREENHEIGHT);"
+  print "      if (menuactive) for (i = 0; i < n; i++) I_VideoBuffer[i] = colormaps[22 * 256 + I_VideoBuffer[i]]; }"
+  done=1 } { print }' Sources/Doom/d_main.c > /tmp/d_main.c && cp /tmp/d_main.c Sources/Doom/d_main.c

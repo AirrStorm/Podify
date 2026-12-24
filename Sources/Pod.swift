@@ -31,7 +31,10 @@ let cases = [Case(name: "Silver", top: rgb(0xEEF0F2), bottom: rgb(0xB4B8BE)), Ca
     Case(name: "Red Wheel", top: rgb(0x2B2C2F), bottom: rgb(0x0B0B0C), darkWheel: true, wheel: rgb(0xC4251F), centre: rgb(0x151517), label: .white),
     Case(name: "Flat Light", top: rgb(0xEAEBED), bottom: rgb(0xEAEBED), wheel: rgb(0xD7D9DD), centre: rgb(0xEAEBED), label: rgb(0x33363B)),
     Case(name: "Flat Dark", top: rgb(0x101113), bottom: rgb(0x101113), darkWheel: true, wheel: rgb(0x26282C), centre: rgb(0x101113), label: rgb(0xD5D8DD)),
-    Case(name: "Match Cover", top: .gray, bottom: .black, darkWheel: true)]
+    Case(name: "Match Cover", top: .gray, bottom: .black, darkWheel: true),
+    Case(name: "Charcoal", top: rgb(0x3A3D42), bottom: rgb(0x1D1F23), darkWheel: true), Case(name: "Navy", top: rgb(0x24365C), bottom: rgb(0x0E1730), darkWheel: true),
+    Case(name: "Plum", top: rgb(0x4A2A52), bottom: rgb(0x1F1026), darkWheel: true), Case(name: "Espresso", top: rgb(0x4A362C), bottom: rgb(0x1F1612), darkWheel: true),
+    Case(name: "Dark Teal", top: rgb(0x175058), bottom: rgb(0x08252A), darkWheel: true)]
 let themes = [Theme(name: "Classic", bg: .white, fg: .black, bar: rgb(0xD5D8DC), accent: rgb(0x1E6FE0)),
     Theme(name: "Dark", bg: rgb(0x111317), fg: .white, bar: rgb(0x2A2D33), accent: rgb(0x3D7BD9)),
     Theme(name: "Retro Green", bg: rgb(0xBFD1A0), fg: rgb(0x172410), bar: rgb(0xA9BD88), accent: rgb(0x344A22)),
@@ -42,7 +45,27 @@ let themes = [Theme(name: "Classic", bg: .white, fg: .black, bar: rgb(0xD5D8DC),
     Theme(name: "Graphite", bg: rgb(0x1C1C1E), fg: rgb(0xE5E5EA), bar: rgb(0x2C2C2E), accent: rgb(0x636366)),
     Theme(name: "Blood Red", bg: rgb(0x14070A), fg: rgb(0xF5DADD), bar: rgb(0x2B0D12), accent: rgb(0xA3132B)),
     Theme(name: "Forest Night", bg: rgb(0x07130D), fg: rgb(0xD5EBDD), bar: rgb(0x102519), accent: rgb(0x1F7A48)),
-    Theme(name: "Neon", bg: rgb(0x0A0014), fg: rgb(0x7DF9FF), bar: rgb(0x1C0633), accent: rgb(0xC0178C))]
+    Theme(name: "Neon", bg: rgb(0x0A0014), fg: rgb(0x7DF9FF), bar: rgb(0x1C0633), accent: rgb(0xC0178C)),
+    Theme(name: "Match Cover", bg: rgb(0x1C1C1E), fg: .white, bar: rgb(0x2C2C2E), accent: rgb(0x636366)),
+    Theme(name: "Charcoal", bg: rgb(0x26282C), fg: rgb(0xECEDEF), bar: rgb(0x34373D), accent: rgb(0x5C6B80)),
+    Theme(name: "Navy Ink", bg: rgb(0x131C33), fg: rgb(0xE1E8FF), bar: rgb(0x1E2A4A), accent: rgb(0x3B5BB5)),
+    Theme(name: "Plum Night", bg: rgb(0x25162B), fg: rgb(0xF3E3F8), bar: rgb(0x36213F), accent: rgb(0x8A4A9E)),
+    Theme(name: "Espresso", bg: rgb(0x261C17), fg: rgb(0xF2E6DA), bar: rgb(0x382A22), accent: rgb(0x9A6A48)),
+    Theme(name: "Deep Teal", bg: rgb(0x0E2A2F), fg: rgb(0xD9F2F2), bar: rgb(0x163C43), accent: rgb(0x1F8A8A))]
+struct Preset { var name: String; var shell: String; var screen: String; var style: Int }
+let presets = [Preset(name: "Classic Silver", shell: "Silver", screen: "Classic", style: 0),
+    Preset(name: "Midnight", shell: "Jet Black", screen: "OLED Black", style: 1),
+    Preset(name: "Red Wheel", shell: "Red Wheel", screen: "Blood Red", style: 0),
+    Preset(name: "Retro Tape", shell: "Flat Light", screen: "Retro Green", style: 3),
+    Preset(name: "Rose Record", shell: "Pink", screen: "Rose", style: 2),
+    Preset(name: "Deep Sea", shell: "Ocean", screen: "Midnight", style: 4),
+    Preset(name: "Forest", shell: "Deep Forest", screen: "Forest Night", style: 2),
+    Preset(name: "Golden Tape", shell: "Gold", screen: "Amber", style: 3),
+    Preset(name: "Neon Night", shell: "Purple", screen: "Neon", style: 4),
+    Preset(name: "Match Cover", shell: "Match Cover", screen: "Match Cover", style: 4),
+    Preset(name: "Charcoal", shell: "Charcoal", screen: "Charcoal", style: 0), Preset(name: "Navy Night", shell: "Navy", screen: "Navy Ink", style: 1),
+    Preset(name: "Plum", shell: "Plum", screen: "Plum Night", style: 2), Preset(name: "Coffee", shell: "Espresso", screen: "Espresso", style: 3),
+    Preset(name: "Teal Depths", shell: "Dark Teal", screen: "Deep Teal", style: 4)]
 struct NeedSpotify: Error {}
 
 @MainActor final class Model: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
@@ -206,6 +229,7 @@ struct NeedSpotify: Error {}
         } catch { lyrics = [(-1, "Couldn't load lyrics")]; lyricsKey = "" }
     }
     @Published var cover3 = Color.gray
+    @Published var coverTheme = themes.first { $0.name == "Match Cover" }!
     private var coloured = ""
     func matchCover() async {
         guard track.art != coloured, let url = URL(string: track.art), let (data, _) = try? await URLSession.shared.data(from: url),
@@ -217,6 +241,10 @@ struct NeedSpotify: Error {}
                 .draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         }
         cover3 = Color(red: Double(p[0]) / 255, green: Double(p[1]) / 255, blue: Double(p[2]) / 255)
+        func tone(_ scale: Double, _ lift: Double = 0) -> Color {
+            Color(red: min(1, Double(p[0]) / 255 * scale + lift), green: min(1, Double(p[1]) / 255 * scale + lift), blue: min(1, Double(p[2]) / 255 * scale + lift))
+        }
+        coverTheme = Theme(name: "Match Cover", bg: tone(0.22), fg: .white, bar: tone(0.4), accent: tone(0.6, 0.12))
     }
     @Published var customising = false
     @Published var searching = false
@@ -342,7 +370,6 @@ struct NeedSpotify: Error {}
             Row(title: "Liked Songs") { await self.liked() },
             Row(title: "Albums") { await self.albums() },
             Row(title: "Search") { self.searching = true },
-            Row(title: "Up Next") { await self.upNext() },
             Row(title: "Brick") { self.paddle = 0.5; self.push(Screen(title: "Brick", kind: .brick)) },
             Row(title: "Doom") { self.push(Screen(title: "Doom", kind: .doom)) },
             Row(title: "Customise") { self.customising = true },
@@ -401,7 +428,10 @@ struct PodView: View {
     @AppStorage("client") private var client = ""
     @Environment(\.scenePhase) private var phase
     @State private var words = ""
-    private var theme: Theme { themes[screenTheme % themes.count] }
+    private var theme: Theme {
+        let chosen = themes[screenTheme % themes.count]
+        return chosen.name == "Match Cover" ? model.coverTheme : chosen
+    }
     private var shell: Case { cases[body_ % cases.count] }
     private let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
 
@@ -424,6 +454,16 @@ struct PodView: View {
                 .background(Color.black, in: RoundedRectangle(cornerRadius: 14))
                 .shadow(color: .black.opacity(0.35), radius: 4, y: 2)
             Spacer()
+            if model.stack.last?.kind == .doom {
+                HStack {
+                    DoomKey(title: "USE", code: 0xa2)
+                    Spacer()
+                    Button("Exit") { model.stack.removeLast() }.font(.footnote.bold()).padding(10).background(.thinMaterial, in: Capsule())
+                    Spacer()
+                    DoomKey(title: "FIRE", code: 0xa3)
+                }.padding(.horizontal, 10)
+                Spacer()
+            }
             Wheel(model: model, dark: shell.darkWheel != flipWheel, centre: shell.name == "Special Red" ? rgb(0xB3101F) : shell.centre, ring: shell.wheel, label: shell.label)
             Spacer()
         }
@@ -463,7 +503,7 @@ struct PodView: View {
             }.padding()
         } else if let s = model.stack.last {
             VStack(spacing: 0) {
-                status(model.stack.count == 1 ? name : s.title)
+                if s.kind != .doom { status(model.stack.count == 1 ? name : s.title) }
                 switch s.kind {
                 case .list:
                     if model.stack.count == 1 {
@@ -476,7 +516,7 @@ struct PodView: View {
                 case .flow: flow(s)
                 case .now: now
                 case .brick: Brick(model: model)
-                case .doom: DoomView { model.stack.removeLast() }
+                case .doom: DoomView()
                 }
             }
         }
@@ -656,9 +696,11 @@ struct Wheel: View {
             Circle().fill(centre.map { shade($0, $0) } ?? (dark ? shade(Color(white: 0.12), Color(white: 0.3)) : shade(Color(white: 0.76), Color(white: 0.93))))
                 .overlay(Circle().stroke(.black.opacity(0.25), lineWidth: 1))
                 .frame(width: 112, height: 112)
-            Circle().fill(.gray.opacity(0.35)).frame(width: down == "mid" ? 112 : 70, height: down == "mid" ? 112 : 70)
-                .offset(x: down == "next" ? 112 : down == "prev" ? -112 : 0, y: down == "menu" ? -112 : down == "play" ? 112 : 0)
-                .opacity(down.isEmpty ? 0 : 1)
+            if down == "mid" { Circle().fill(.black.opacity(0.18)).frame(width: 112, height: 112) }
+            else if !down.isEmpty {
+                Wedge(angle: down == "menu" ? -90 : down == "next" ? 0 : down == "play" ? 90 : 180)
+                    .fill(RadialGradient(colors: [.gray.opacity(0.1), .gray.opacity(0.45)], center: .center, startRadius: 56, endRadius: 145))
+            }
         }
         .font(.system(size: 17, weight: .heavy))
         .foregroundStyle(label ?? (dark ? Color(white: 0.75) : Color(white: 0.55)))
@@ -672,7 +714,7 @@ struct Wheel: View {
                     let zone = hypot(x, y) < 56 ? "mid" : abs(x) > abs(y) ? (x > 0 ? "next" : "prev") : (y < 0 ? "menu" : "play")
                     if zone != down {
                         held.forEach(releaseDoomKey)
-                        held = zone == "mid" ? [0xa3, 13] : [zone == "menu" ? 0xad : zone == "play" ? 0xaf : zone == "prev" ? 0xac : 0xae]
+                        held = zone == "mid" ? [0xa3, 0xa2, 13] : [zone == "menu" ? 0xad : zone == "play" ? 0xaf : zone == "prev" ? 0xac : 0xae]
                         held.forEach { pod_doom_key($0, 1) }
                         down = zone
                     }
@@ -726,9 +768,32 @@ struct Customise: View {
     @State private var picked: PhotosPickerItem?
     @State private var previewing = false
 
+    private func dots(_ c: Int, _ t: Int) -> [Color] {
+        let plain: Color = cases[c].darkWheel ? .black : .white
+        return [cases[c].top, cases[c].wheel ?? plain, themes[t].accent]
+    }
+
     var body: some View {
         NavigationStack {
             Form {
+                Section("Presets") {
+                    ForEach(presets, id: \.name) { preset in
+                        let c = cases.firstIndex { $0.name == preset.shell } ?? 0
+                        let t = themes.firstIndex { $0.name == preset.screen } ?? 0
+                        Button {
+                            body_ = c; screenTheme = t; nowStyle = preset.style; flipWheel = false
+                        } label: {
+                            HStack {
+                                Text(preset.name).foregroundStyle(.primary)
+                                Spacer()
+                                ForEach(Array(dots(c, t).enumerated()), id: \.offset) { dot in
+                                    Circle().fill(dot.element).frame(width: 16, height: 16).overlay(Circle().stroke(.gray.opacity(0.5)))
+                                }
+                                if body_ == c && screenTheme == t && nowStyle == preset.style { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                }
                 Section("iPod") {
                     TextField("Name", text: $name)
                     Picker("Case", selection: $body_) { ForEach(cases.indices, id: \.self) { Text(cases[$0].name).tag($0) } }
@@ -801,5 +866,17 @@ struct Brick: View {
             if let hit = bricks.first(where: { rect($0).contains(ball) }) { bricks.remove(hit); speed.dy = -speed.dy }
             if ball.y > 1 || bricks.isEmpty { speed = .zero }
         }
+    }
+}
+
+struct Wedge: Shape {
+    let angle: Double
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        let c = CGPoint(x: r.midX, y: r.midY)
+        p.addArc(center: c, radius: r.width / 2, startAngle: .degrees(angle - 45), endAngle: .degrees(angle + 45), clockwise: false)
+        p.addArc(center: c, radius: 56, startAngle: .degrees(angle + 45), endAngle: .degrees(angle - 45), clockwise: true)
+        p.closeSubpath()
+        return p
     }
 }
