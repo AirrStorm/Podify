@@ -14,7 +14,21 @@ struct PodError: LocalizedError { var errorDescription: String? }
 typealias JSON = [String: Any]
 
 let redirect = "podipod://callback"
-let bodies: [(String, Color)] = [("Silver", Color(white: 0.84)), ("Black", Color(white: 0.12)), ("Blue", .blue), ("Pink", .pink), ("Green", .green), ("Red", Color(red: 0.6, green: 0.05, blue: 0.1))]
+struct Case { var name: String; var top: Color; var bottom: Color; var darkWheel = false }
+struct Theme { var name: String; var bg: Color; var fg: Color; var bar: Color; var accent: Color }
+func rgb(_ h: Int) -> Color { Color(red: Double(h >> 16) / 255, green: Double(h >> 8 & 255) / 255, blue: Double(h & 255) / 255) }
+let cases = [Case(name: "Silver", top: rgb(0xEEF0F2), bottom: rgb(0xB4B8BE)), Case(name: "Black", top: rgb(0x404247), bottom: rgb(0x0E0F11), darkWheel: true),
+    Case(name: "Blue", top: rgb(0x8CCBF0), bottom: rgb(0x2D75B5)), Case(name: "Pink", top: rgb(0xF9BFD6), bottom: rgb(0xD4497F)),
+    Case(name: "Green", top: rgb(0xC9E89A), bottom: rgb(0x6A9E35)), Case(name: "Gold", top: rgb(0xF6E3AE), bottom: rgb(0xB8953F)),
+    Case(name: "Purple", top: rgb(0xC3A6EE), bottom: rgb(0x5E3A9E)), Case(name: "Special Red", top: rgb(0x2B2C30), bottom: rgb(0x08080A), darkWheel: false),
+    Case(name: "Sunset", top: rgb(0xFFB36B), bottom: rgb(0x7B2A78)), Case(name: "Ocean", top: rgb(0x35D0BA), bottom: rgb(0x10306B), darkWheel: true)]
+let themes = [Theme(name: "Classic", bg: .white, fg: .black, bar: rgb(0xD5D8DC), accent: rgb(0x1E6FE0)),
+    Theme(name: "Dark", bg: rgb(0x111317), fg: .white, bar: rgb(0x2A2D33), accent: rgb(0x3D7BD9)),
+    Theme(name: "Retro Green", bg: rgb(0xBFD1A0), fg: rgb(0x172410), bar: rgb(0xA9BD88), accent: rgb(0x344A22)),
+    Theme(name: "Midnight", bg: rgb(0x0B1030), fg: rgb(0xDCE4FF), bar: rgb(0x1B2355), accent: rgb(0x7A5CFF)),
+    Theme(name: "Rose", bg: rgb(0xFFF0F4), fg: rgb(0x4A1526), bar: rgb(0xF6CBD8), accent: rgb(0xD6336C)),
+    Theme(name: "Amber", bg: .black, fg: rgb(0xFFB000), bar: rgb(0x2A1D00), accent: rgb(0x8A5A00))]
+struct NeedSpotify: Error {}
 
 @MainActor final class Model: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
     @Published var stack: [Screen] = []
@@ -81,22 +95,36 @@ let bodies: [(String, Color)] = [("Silver", Color(white: 0.84)), ("Black", Color
         if status >= 400 { throw PodError(errorDescription: (json["error"] as? JSON)?["message"] as? String ?? "Spotify error \(status)") }
         return json
     }
+    var pending: (() async -> Void)?
     func phone() async throws -> String {
         let devices = try await api("/me/player/devices")["devices"] as? [JSON] ?? []
         let phones = devices.filter { $0["type"] as? String == "Smartphone" }
         if let id = (phones.first { $0["is_active"] as? Bool == true } ?? phones.first)?["id"] as? String { return id }
-        if let url = URL(string: "spotify:") { await UIApplication.shared.open(url) }
-        throw PodError(errorDescription: "Spotify opened. Come back and try again")
+        throw NeedSpotify()
     }
-    func command(_ path: String, _ method: String = "PUT", body: JSON? = nil) async {
-        do {
-            let id = try await phone()
-            try await api("/me/player/\(path)\(path.contains("?") ? "&" : "?")device_id=\(id)", method, body: body)
-            message = ""
-            try? await Task.sleep(for: .milliseconds(500))
-            await refresh()
-        } catch { message = error.localizedDescription }
+    @discardableResult func command(_ path: String, _ method: String = "PUT", body: JSON? = nil, retry: Bool = false) async -> Bool {
+        for attempt in 1...(retry ? 6 : 1) {
+            do {
+                let id = try await phone()
+                try await api("/me/player/\(path)\(path.contains("?") ? "&" : "?")device_id=\(id)", method, body: body)
+                message = ""
+                try? await Task.sleep(for: .milliseconds(500))
+                await refresh()
+                return true
+            } catch is NeedSpotify {
+                if retry { try? await Task.sleep(for: .seconds(1)); if attempt == 6 { message = "Spotify isn't ready. Try again" }; continue }
+                pending = {
+                    if await self.command(path, method, body: body, retry: true), path == "play" { self.showNow() }
+                }
+                message = "Tap ◀ iPod (top left) to return"
+                if let url = URL(string: "spotify:") { _ = await UIApplication.shared.open(url) }
+                return false
+            } catch { message = error.localizedDescription; return false }
+        }
+        return false
     }
+    func resume() async { if let p = pending { pending = nil; await p() } }
+    func showNow() { if stack.last?.kind != .now { push(Screen(title: "Now Playing", kind: .now)) } }
     func refresh() async {
         guard loggedIn, let json = try? await api("/me/player"), let item = json["item"] as? JSON else { return }
         track = Track(name: item["name"] as? String ?? "", artist: (item["artists"] as? [JSON])?.first?["name"] as? String ?? "",
@@ -107,7 +135,7 @@ let bodies: [(String, Color)] = [("Silver", Color(white: 0.84)), ("Black", Color
 
     // MARK: Menus
     func push(_ screen: Screen) { stack.append(screen) }
-    func play(_ body: JSON) async { await command("play", body: body); push(Screen(title: "Now Playing", kind: .now)) }
+    func play(_ body: JSON) async { if await command("play", body: body) { showNow() } }
     func load(_ title: String, _ path: String, kind: Screen.Kind = .list, first: [Row] = [], map: @escaping (JSON) -> Row?) async {
         do {
             var rows = first, next: String? = path
@@ -119,8 +147,9 @@ let bodies: [(String, Color)] = [("Silver", Color(white: 0.84)), ("Black", Color
             push(Screen(title: title, kind: kind, rows: rows.isEmpty ? [Row(title: "Nothing here")] : rows))
         } catch { message = error.localizedDescription }
     }
-    func albums(_ kind: Screen.Kind) async {
-        await load(kind == .flow ? "Cover Flow" : "Albums", "/me/albums?limit=50", kind: kind) { item in
+    var flowKind: Screen.Kind { (UserDefaults.standard.object(forKey: "flow") as? Bool ?? true) ? .flow : .list }
+    func albums() async {
+        await load("Albums", "/me/albums?limit=50", kind: flowKind) { item in
             guard let a = item["album"] as? JSON, let id = a["id"] as? String, let uri = a["uri"] as? String, let name = a["name"] as? String else { return nil }
             return Row(title: name, art: self.cover(a)) {
                 await self.load(name, "/albums/\(id)/tracks?limit=50") { t in
@@ -131,34 +160,33 @@ let bodies: [(String, Color)] = [("Silver", Color(white: 0.84)), ("Black", Color
         }
     }
     func playlists() async {
-        await load("Playlists", "/me/playlists?limit=50") { p in
+        await load("Playlists", "/me/playlists?limit=50", kind: flowKind) { p in
             guard let id = p["id"] as? String, let uri = p["uri"] as? String, let name = p["name"] as? String else { return nil }
-            return Row(title: name) {
-                let all = Row(title: "Play playlist") { await self.play(["context_uri": uri]) }
+            return Row(title: name, art: self.cover(p)) {
+                let all = Row(title: "Play playlist", art: self.cover(p)) { await self.play(["context_uri": uri]) }
                 let before = self.stack.count
-                await self.load(name, "/playlists/\(id)/items?limit=50", first: [all]) { x in
+                await self.load(name, "/playlists/\(id)/items?limit=50", kind: self.flowKind, first: [all]) { x in
                     guard let t = (x["item"] ?? x["track"]) as? JSON, let track = t["uri"] as? String else { return nil }
-                    return Row(title: t["name"] as? String ?? "") { await self.play(["context_uri": uri, "offset": ["uri": track]]) }
+                    return Row(title: t["name"] as? String ?? "", art: self.cover(t["album"] as? JSON)) { await self.play(["context_uri": uri, "offset": ["uri": track]]) }
                 }
-                if self.stack.count == before { self.push(Screen(title: name, rows: [all])); self.message = "" }
+                if self.stack.count == before { self.push(Screen(title: name, kind: self.flowKind, rows: [all])); self.message = "" }
             }
         }
     }
     func liked() async {
         var uris: [String] = []
-        await load("Liked Songs", "/me/tracks?limit=50") { x in
+        await load("Liked Songs", "/me/tracks?limit=50", kind: flowKind) { x in
             guard let t = x["track"] as? JSON, let uri = t["uri"] as? String else { return nil }
             uris.append(uri)
             let n = uris.count - 1
-            return Row(title: t["name"] as? String ?? "") { await self.play(["uris": Array(uris[n...].prefix(100))]) }
+            return Row(title: t["name"] as? String ?? "", art: self.cover(t["album"] as? JSON)) { await self.play(["uris": Array(uris[n...].prefix(100))]) }
         }
     }
     func home() -> Screen {
         Screen(title: "Pod", rows: [
-            Row(title: "Cover Flow") { await self.albums(.flow) },
             Row(title: "Playlists") { await self.playlists() },
             Row(title: "Liked Songs") { await self.liked() },
-            Row(title: "Albums") { await self.albums(.list) },
+            Row(title: "Albums") { await self.albums() },
             Row(title: "Shuffle On") { await self.command("shuffle?state=true") },
             Row(title: "Shuffle Off") { await self.command("shuffle?state=false") },
             Row(title: "Repeat All") { await self.command("repeat?state=context") },
@@ -174,7 +202,8 @@ let bodies: [(String, Color)] = [("Silver", Color(white: 0.84)), ("Black", Color
             track.position = min(track.duration, max(0, track.position + Double(step) * 5000))
             return
         }
-        let new = min(stack[top].rows.count - 1, max(0, stack[top].index + step))
+        let count = max(1, stack[top].rows.count)
+        let new = (stack[top].index + step + count) % count
         if new != stack[top].index { stack[top].index = new; UISelectionFeedbackGenerator().selectionChanged() }
     }
     func seek() async { if stack.last?.kind == .now { await command("seek?position_ms=\(Int(track.position))") } }
@@ -201,30 +230,40 @@ func clock(_ ms: Double) -> String { String(format: "%d:%02d", Int(ms) / 60000, 
 struct PodView: View {
     @StateObject private var model = Model()
     @AppStorage("body") private var body_ = 0
-    @AppStorage("darkWheel") private var darkWheel = false
+    @AppStorage("screenTheme") private var screenTheme = 0
+    @AppStorage("nowStyle") private var nowStyle = 0
+    @AppStorage("flow") private var coverFlow = true
+    @AppStorage("darkWheel") private var flipWheel = false
+    @AppStorage("name") private var name = "iPod"
     @AppStorage("client") private var client = ""
+    @Environment(\.scenePhase) private var phase
     @State private var picked: PhotosPickerItem?
     @State private var picking = false
+    @State private var renaming = false
+    private var theme: Theme { themes[screenTheme % themes.count] }
+    private var shell: Case { cases[body_ % cases.count] }
     private let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(spacing: 0) {
             screen
                 .frame(maxWidth: 350).frame(height: 290)
-                .background(.white).foregroundStyle(.black)
+                .background(theme.bg).foregroundStyle(theme.fg)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay(shade(.white.opacity(0.18), .clear).frame(height: 90).frame(maxHeight: .infinity, alignment: .top).allowsHitTesting(false))
                 .padding(7)
                 .background(Color.black, in: RoundedRectangle(cornerRadius: 14))
                 .shadow(color: .black.opacity(0.35), radius: 4, y: 2)
             Spacer()
-            Wheel(model: model, dark: darkWheel)
+            Wheel(model: model, dark: shell.darkWheel != flipWheel, centre: shell.name == "Special Red" ? rgb(0xB3101F) : nil)
             Spacer()
             Menu {
-                Picker("Case colour", selection: $body_) {
-                    ForEach(bodies.indices, id: \.self) { Text(bodies[$0].0).tag($0) }
-                }.pickerStyle(.menu)
-                Toggle("Black wheel", isOn: $darkWheel)
+                Picker("iPod case", selection: $body_) { ForEach(cases.indices, id: \.self) { Text(cases[$0].name).tag($0) } }.pickerStyle(.menu)
+                Picker("Screen theme", selection: $screenTheme) { ForEach(themes.indices, id: \.self) { Text(themes[$0].name).tag($0) } }.pickerStyle(.menu)
+                Picker("Song screen", selection: $nowStyle) { Text("Classic").tag(0); Text("Big art").tag(1); Text("Vinyl").tag(2) }.pickerStyle(.menu)
+                Toggle("Cover Flow", isOn: $coverFlow)
+                Toggle("Flip wheel colour", isOn: $flipWheel)
+                Button("Rename iPod") { renaming = true }
                 Button("Choose photo") { picking = true }
                 Button("Remove photo") { model.photo = nil; try? FileManager.default.removeItem(at: Model.photoURL) }
             } label: {
@@ -235,11 +274,13 @@ struct PodView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             ZStack {
-                bodies[body_ % bodies.count].1
+                shade(shell.top, shell.bottom)
                 if let photo = model.photo { Image(uiImage: photo).resizable().scaledToFill() }
                 LinearGradient(colors: [.white.opacity(0.35), .clear, .black.opacity(0.3)], startPoint: .topLeading, endPoint: .bottomTrailing)
             }.ignoresSafeArea()
         }
+        .alert("Rename iPod", isPresented: $renaming) { TextField("Name", text: $name) }
+        .onChange(of: phase) { if phase == .active { Task { await model.resume() } } }
         .photosPicker(isPresented: $picking, selection: $picked, matching: .images)
         .onAppear { UIDevice.current.isBatteryMonitoringEnabled = true }
         .onReceive(timer) { _ in Task { await model.refresh() } }
@@ -264,7 +305,7 @@ struct PodView: View {
             }.padding()
         } else if let s = model.stack.last {
             VStack(spacing: 0) {
-                status(s.title)
+                status(model.stack.count == 1 ? name : s.title)
                 switch s.kind {
                 case .list:
                     if model.stack.count == 1 {
@@ -290,7 +331,7 @@ struct PodView: View {
             Image(systemName: level > 0.6 ? "battery.100percent" : level > 0.3 ? "battery.50percent" : "battery.25percent").foregroundStyle(.green)
         }
         .font(.footnote.bold()).padding(.horizontal, 8).frame(minHeight: 28)
-        .background(shade(.white, Color(white: 0.72)))
+        .background(theme.bar)
         .overlay(alignment: .bottom) { Color.gray.frame(height: 1) }
     }
     private func list(_ s: Screen) -> some View {
@@ -305,8 +346,8 @@ struct PodView: View {
                             if on { Image(systemName: "chevron.right") }
                         }
                         .font(.system(size: 16, weight: .bold)).padding(.horizontal, 8).frame(height: 32)
-                        .foregroundStyle(on ? Color.white : Color.black)
-                        .background { if on { gloss } }
+                        .foregroundStyle(on ? Color.white : theme.fg)
+                        .background { if on { shade(theme.accent.opacity(0.75), theme.accent) } }
                         .id(n)
                     }
                 }
@@ -345,20 +386,28 @@ struct PodView: View {
     private var now: some View {
         let t = model.track
         let fraction = min(1, max(0, t.position / max(1, t.duration)))
-        return VStack(spacing: 10) {
-            HStack(spacing: 14) {
-                mirrored(t.art, 130).rotation3DEffect(.degrees(14), axis: (x: 0, y: 1, z: 0))
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(t.name).font(.headline).lineLimit(3)
-                    Text(t.artist).font(.subheadline.bold()).foregroundStyle(.gray).lineLimit(2)
-                }.frame(maxWidth: .infinity, alignment: .leading)
+        let info = VStack(spacing: 4) {
+            Text(t.name).font(.headline).lineLimit(2)
+            Text(t.artist).font(.subheadline.bold()).opacity(0.6).lineLimit(1)
+        }.multilineTextAlignment(.center)
+        return VStack(spacing: 8) {
+            Group {
+                if nowStyle == 1 {
+                    VStack(spacing: 8) { art(t.art, 160).shadow(radius: 6); info }
+                } else if nowStyle == 2 {
+                    VStack(spacing: 8) {
+                        ZStack {
+                            Circle().fill(.black).frame(width: 164, height: 164)
+                            art(t.art, 106).clipShape(Circle()).rotationEffect(.degrees(t.position / 25)).animation(.linear(duration: 3), value: t.position)
+                            Circle().fill(theme.bg).frame(width: 12, height: 12)
+                        }
+                        info
+                    }
+                } else {
+                    HStack(spacing: 14) { mirrored(t.art, 130).rotation3DEffect(.degrees(14), axis: (x: 0, y: 1, z: 0)); info }
+                }
             }.frame(maxHeight: .infinity)
-            GeometryReader { g in
-                ZStack(alignment: .leading) {
-                    shade(Color(white: 0.75), .white)
-                    gloss.frame(width: g.size.width * fraction)
-                }.clipShape(Capsule()).overlay(Capsule().stroke(.gray))
-            }.frame(height: 12)
+            ProgressView(value: fraction).tint(theme.accent)
             HStack { Text(clock(t.position)); Spacer(); Text("-" + clock(max(0, t.duration - t.position))) }
                 .font(.caption.bold()).monospacedDigit()
         }.padding(12)
@@ -368,6 +417,7 @@ struct PodView: View {
 struct Wheel: View {
     let model: Model
     let dark: Bool
+    var centre: Color?
     @State private var last: Double?
     @State private var travelled = 0.0
     @State private var pending = 0.0
@@ -382,7 +432,7 @@ struct Wheel: View {
             Image(systemName: "forward.end.alt.fill").offset(x: 112)
             Image(systemName: "backward.end.alt.fill").offset(x: -112)
             Image(systemName: "playpause.fill").offset(y: 112)
-            Circle().fill(dark ? shade(Color(white: 0.12), Color(white: 0.3)) : shade(Color(white: 0.76), Color(white: 0.93)))
+            Circle().fill(centre.map { shade($0, $0) } ?? (dark ? shade(Color(white: 0.12), Color(white: 0.3)) : shade(Color(white: 0.76), Color(white: 0.93))))
                 .overlay(Circle().stroke(.black.opacity(0.25), lineWidth: 1))
                 .frame(width: 112, height: 112)
         }
