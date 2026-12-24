@@ -1,21 +1,33 @@
 import SwiftUI
 
-struct DoomView: View {
-    @State private var frame: CGImage?
-    private let timer = Timer.publish(every: 1.0 / 35, on: .main, in: .common).autoconnect()
+/// Runs the game on its own thread, so that touches are never stuck waiting behind it.
+final class DoomEngine: ObservableObject {
+    static let shared = DoomEngine()
+    @Published var frame: CGImage?
+    var running = false
+    private var thread: Thread?
 
-    var body: some View {
-        ZStack {
-            Color.black
-            if let frame { Image(decorative: frame, scale: 1).resizable().interpolation(.none).scaledToFit() }
-            else { Text("Loading Doom…").foregroundStyle(.white) }
-        }
-        .onReceive(timer) { _ in
-            guard let wad = Bundle.main.path(forResource: "freedoom1", ofType: "wad") else { return }
+    func start() {
+        running = true
+        guard thread == nil, let wad = Bundle.main.path(forResource: "freedoom1", ofType: "wad") else { return }
+        let t = Thread { [unowned self] in
             pod_doom_start(wad, URL.documentsDirectory.path())
-            pod_doom_tick()
-            frame = picture()
+            var busy = false
+            while true {
+                if !running { Thread.sleep(forTimeInterval: 0.1); continue }
+                autoreleasepool {
+                    pod_doom_tick()
+                    guard !busy, let image = picture() else { return }
+                    busy = true
+                    DispatchQueue.main.async { self.frame = image; busy = false }
+                }
+                Thread.sleep(forTimeInterval: 0.005)
+            }
         }
+        t.stackSize = 8 << 20
+        t.qualityOfService = .userInteractive
+        thread = t
+        t.start()
     }
     private func picture() -> CGImage? {
         guard let pixels = pod_doom_frame(), let data = CFDataCreate(nil, pixels.assumingMemoryBound(to: UInt8.self), 640 * 400 * 4), let provider = CGDataProvider(data: data) else { return nil }
@@ -25,9 +37,22 @@ struct DoomView: View {
     }
 }
 
-/// A short delay, so that a quick tap still lasts long enough for the game to see it.
+struct DoomView: View {
+    @ObservedObject private var engine = DoomEngine.shared
+    var body: some View {
+        ZStack {
+            Color.black
+            if let frame = engine.frame { Image(decorative: frame, scale: 1).resizable().interpolation(.none).scaledToFit() }
+            else { Text("Loading Doom…").foregroundStyle(.white) }
+        }
+        .onAppear { engine.start() }
+        .onDisappear { engine.running = false }
+    }
+}
+
+/// A very short delay, so that a quick tap still lasts long enough for the game to see it.
 func releaseDoomKey(_ code: Int32) {
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { pod_doom_key(code, 0) }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { pod_doom_key(code, 0) }
 }
 
 struct DoomKey: View {

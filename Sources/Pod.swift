@@ -3,9 +3,10 @@ import PhotosUI
 import AuthenticationServices
 import CryptoKit
 import AudioToolbox
+import ActivityKit
 
 @main struct PodApp: App {
-    init() { URLCache.shared = URLCache(memoryCapacity: 50_000_000, diskCapacity: 300_000_000) }
+    init() { PodRemote.run = { await Model.shared.remote($0) }; URLCache.shared = URLCache(memoryCapacity: 50_000_000, diskCapacity: 300_000_000) }
     var body: some Scene { WindowGroup { PodView() } }
 }
 
@@ -78,6 +79,28 @@ struct NeedSpotify: Error {}
     private var access = "", expires = Date.distantPast, session: ASWebAuthenticationSession?
     private let store = UserDefaults.standard
 
+    static let shared = Model()
+    private var sent: PodAttributes.ContentState?
+    func remote(_ what: String) async {
+        await refresh()
+        if what == "toggle" { await playPause() } else { await command(what, "POST") }
+    }
+    func updateIsland() async {
+        let live = Activity<PodAttributes>.activities.first
+        guard store.object(forKey: "island") as? Bool ?? true else { await live?.end(nil, dismissalPolicy: .immediate); return }
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        UIColor(themes[store.integer(forKey: "screenTheme") % themes.count].accent).getRed(&r, green: &g, blue: &b, alpha: &a)
+        let start = track.stamp.addingTimeInterval(-track.position / 1000)
+        let state = PodAttributes.ContentState(title: String(track.name.prefix(80)), artist: String(track.artist.prefix(60)), playing: track.playing,
+            start: start, end: start.addingTimeInterval(track.duration / 1000), tint: [r, g, b].map { Double($0) })
+        let content = ActivityContent(state: state, staleDate: nil)
+        if let live {
+            if state != sent { await live.update(content); sent = state }
+        } else if track.playing && UIApplication.shared.applicationState == .active {
+            _ = try? Activity.request(attributes: PodAttributes(), content: content)
+            sent = state
+        }
+    }
     override init() { super.init(); stack = [home()] }
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first ?? ASPresentationAnchor()
@@ -303,11 +326,14 @@ struct NeedSpotify: Error {}
     func showNow() { if stack.last?.kind != .now { push(Screen(title: "Now Playing", kind: .now)) } }
     func refresh() async {
         guard loggedIn, let json = try? await api("/me/player"), let item = json["item"] as? JSON else { return }
-        track = Track(name: item["name"] as? String ?? "", artist: (item["artists"] as? [JSON])?.first?["name"] as? String ?? "",
+        let new = Track(name: item["name"] as? String ?? "", artist: (item["artists"] as? [JSON])?.first?["name"] as? String ?? "",
                       art: cover(item["album"] as? JSON) ?? "", position: json["progress_ms"] as? Double ?? 0,
                       duration: item["duration_ms"] as? Double ?? 1, playing: json["is_playing"] as? Bool ?? false, album: (item["album"] as? JSON)?["name"] as? String ?? "", uri: item["uri"] as? String ?? "")
-        shuffling = json["shuffle_state"] as? Bool ?? false
-        repeating = (json["repeat_state"] as? String ?? "off") != "off"
+        if new.name != track.name || new.playing != track.playing || new.art != track.art || abs(new.live - track.live) > 1500 { track = new }
+        let mix = json["shuffle_state"] as? Bool ?? false, again = (json["repeat_state"] as? String ?? "off") != "off"
+        if mix != shuffling { shuffling = mix }
+        if again != repeating { repeating = again }
+        await updateIsland()
         await loadLyrics()
         await matchCover()
     }
@@ -425,7 +451,7 @@ let gloss = shade(Color(red: 0.42, green: 0.74, blue: 0.98), Color(red: 0.05, gr
 func clock(_ ms: Double) -> String { String(format: "%d:%02d", Int(ms) / 60000, Int(ms) / 1000 % 60) }
 
 struct PodView: View {
-    @StateObject private var model = Model()
+    @StateObject private var model = Model.shared
     @AppStorage("body") private var body_ = 0
     @AppStorage("screenTheme") private var screenTheme = 0
     @AppStorage("nowStyle") private var nowStyle = 0
@@ -570,11 +596,7 @@ struct PodView: View {
             .onAppear { proxy.scrollTo(s.index) }
         }.id(s.title)
     }
-    private func art(_ url: String?, _ size: CGFloat) -> some View {
-        AsyncImage(url: URL(string: url ?? "")) { $0.resizable() } placeholder: {
-            ZStack { shade(Color(white: 0.8), Color(white: 0.55)); Image(systemName: "music.note").font(.largeTitle).foregroundStyle(.white) }
-        }.frame(width: size, height: size)
-    }
+    private func art(_ url: String?, _ size: CGFloat) -> some View { Art(url: url ?? "").frame(width: size, height: size) }
     private func mirrored(_ url: String?, _ size: CGFloat) -> some View {
         VStack(spacing: 2) {
             art(url, size)
@@ -705,15 +727,14 @@ struct Wheel: View {
             Circle().fill(centre.map { shade($0, $0) } ?? (dark ? shade(Color(white: 0.12), Color(white: 0.3)) : shade(Color(white: 0.76), Color(white: 0.93))))
                 .overlay(Circle().stroke(.black.opacity(0.25), lineWidth: 1))
                 .frame(width: 112, height: 112)
-            if down == "mid" { Circle().fill(.black.opacity(0.1)).frame(width: 112, height: 112) }
-            else if !down.isEmpty {
-                Wedge(angle: down == "menu" ? -90 : down == "next" ? 0 : down == "play" ? 90 : 180)
-                    .fill(RadialGradient(colors: [.clear, .gray.opacity(0.28)], center: .center, startRadius: 80, endRadius: 145))
-            }
+                .scaleEffect(down == "mid" ? 0.94 : 1).brightness(down == "mid" ? -0.05 : 0)
         }
         .font(.system(size: 17, weight: .heavy))
         .foregroundStyle(label ?? (dark ? Color(white: 0.75) : Color(white: 0.55)))
         .frame(width: size, height: size)
+        .rotation3DEffect(.degrees(down == "menu" || down == "next" ? 7 : down == "play" || down == "prev" ? -7 : 0),
+                          axis: (x: down == "menu" || down == "play" ? 1.0 : 0.0, y: down == "next" || down == "prev" ? 1.0 : 0.0, z: 0.0), perspective: 0.4)
+        .animation(.spring(response: 0.18, dampingFraction: 0.6), value: down)
         .contentShape(Circle())
         .gesture(DragGesture(minimumDistance: 0)
             .onChanged { v in
@@ -775,6 +796,7 @@ struct Customise: View {
     @AppStorage("flow") private var coverFlow = true
     @AppStorage("darkWheel") private var flipWheel = false
     @AppStorage("clicks") private var clicks = true
+    @AppStorage("island") private var island = true
     @AppStorage("name") private var name = "iPod"
     @State private var picked: PhotosPickerItem?
     @State private var previewing = false
@@ -819,6 +841,7 @@ struct Customise: View {
                     }
                     Toggle("Cover Flow", isOn: $coverFlow)
                     Toggle("Click sounds", isOn: $clicks)
+                    Toggle("Dynamic Island", isOn: $island)
                 }
             }
             .navigationTitle("Customise")
@@ -909,14 +932,22 @@ struct Brick: View {
     }
 }
 
-struct Wedge: Shape {
-    let angle: Double
-    func path(in r: CGRect) -> Path {
-        var p = Path()
-        let c = CGPoint(x: r.midX, y: r.midY)
-        p.addArc(center: c, radius: r.width / 2, startAngle: .degrees(angle - 45), endAngle: .degrees(angle + 45), clockwise: false)
-        p.addArc(center: c, radius: 56, startAngle: .degrees(angle + 45), endAngle: .degrees(angle - 45), clockwise: true)
-        p.closeSubpath()
-        return p
+
+struct Art: View {
+    static let cache = NSCache<NSString, UIImage>()
+    let url: String
+    @State private var loaded: (String, UIImage)?
+    var body: some View {
+        Group {
+            if let image = Art.cache.object(forKey: url as NSString) ?? (loaded?.0 == url ? loaded?.1 : nil) { Image(uiImage: image).resizable() }
+            else { ZStack { shade(Color(white: 0.8), Color(white: 0.55)); Image(systemName: "music.note").font(.largeTitle).foregroundStyle(.white) } }
+        }
+        .task(id: url) {
+            guard Art.cache.object(forKey: url as NSString) == nil, let link = URL(string: url), let (data, _) = try? await URLSession.shared.data(from: link),
+                  let full = UIImage(data: data) else { return }
+            let small = await full.byPreparingThumbnail(ofSize: CGSize(width: 480, height: 480)) ?? full
+            Art.cache.setObject(small, forKey: url as NSString)
+            loaded = (url, small)
+        }
     }
 }

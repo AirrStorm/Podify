@@ -7,9 +7,9 @@
 #include "Bridge.h"
 
 static unsigned short queue[64];
-static unsigned int head, tail;
+static _Atomic unsigned int head, tail;
 
-void pod_doom_key(int key, int down) { queue[head++ % 64] = (unsigned short)((down ? 256 : 0) | (key & 255)); }
+void pod_doom_key(int key, int down) { unsigned int h = head; queue[h % 64] = (unsigned short)((down ? 256 : 0) | (key & 255)); head = h + 1; }
 int DG_GetKey(int *pressed, unsigned char *key) {
     if (tail == head) return 0;
     unsigned short k = queue[tail++ % 64];
