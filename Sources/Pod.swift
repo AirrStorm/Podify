@@ -246,6 +246,8 @@ struct NeedSpotify: Error {}
         }
         coverTheme = Theme(name: "Match Cover", bg: tone(0.22), fg: .white, bar: tone(0.4), accent: tone(0.6, 0.12))
     }
+    @Published var shuffling = false
+    @Published var repeating = false
     @Published var customising = false
     @Published var searching = false
     @Published var paddle = 0.5
@@ -305,6 +307,8 @@ struct NeedSpotify: Error {}
         track = Track(name: item["name"] as? String ?? "", artist: (item["artists"] as? [JSON])?.first?["name"] as? String ?? "",
                       art: cover(item["album"] as? JSON) ?? "", position: json["progress_ms"] as? Double ?? 0,
                       duration: item["duration_ms"] as? Double ?? 1, playing: json["is_playing"] as? Bool ?? false, album: (item["album"] as? JSON)?["name"] as? String ?? "", uri: item["uri"] as? String ?? "")
+        shuffling = json["shuffle_state"] as? Bool ?? false
+        repeating = (json["repeat_state"] as? String ?? "off") != "off"
         await loadLyrics()
         await matchCover()
     }
@@ -373,10 +377,14 @@ struct NeedSpotify: Error {}
             Row(title: "Brick") { self.paddle = 0.5; self.push(Screen(title: "Brick", kind: .brick)) },
             Row(title: "Doom") { self.push(Screen(title: "Doom", kind: .doom)) },
             Row(title: "Customise") { self.customising = true },
-            Row(title: "Shuffle On") { await self.command("shuffle?state=true") },
-            Row(title: "Shuffle Off") { await self.command("shuffle?state=false") },
-            Row(title: "Repeat All") { await self.command("repeat?state=context") },
-            Row(title: "Repeat Off") { await self.command("repeat?state=off") },
+            Row(title: "Shuffle") {
+                let on = !self.shuffling
+                if await self.command("shuffle?state=\(on)") { self.shuffling = on }
+            },
+            Row(title: "Repeat") {
+                let on = !self.repeating
+                if await self.command("repeat?state=\(on ? "context" : "off")") { self.repeating = on }
+            },
             Row(title: "Now Playing") { self.push(Screen(title: "Now Playing", kind: .now)) },
             Row(title: "Log Out") { self.logout() }])
     }
@@ -546,7 +554,9 @@ struct PodView: View {
                             if model.pins.contains(s.rows[n].pin ?? "") { Image(systemName: "pin.fill").font(.caption) }
                             Text(s.rows[n].title).lineLimit(1)
                             Spacer()
-                            if on { Image(systemName: "chevron.right") }
+                            if s.rows[n].title == "Shuffle" && model.stack.count == 1 { Text(model.shuffling ? "On" : "Off") }
+                            else if s.rows[n].title == "Repeat" && model.stack.count == 1 { Text(model.repeating ? "On" : "Off") }
+                            else if on { Image(systemName: "chevron.right") }
                         }
                         .font(.system(size: 16, weight: .bold)).padding(.horizontal, 8).frame(height: 32)
                         .foregroundStyle(on ? Color.white : theme.fg)
@@ -839,6 +849,11 @@ struct Brick: View {
     private func rect(_ i: Int) -> CGRect { CGRect(x: Double(i % 8) / 8, y: 0.08 + Double(i / 8) * 0.07, width: 0.115, height: 0.055) }
 
     var body: some View {
+        GeometryReader { area in board.gesture(DragGesture(minimumDistance: 0)
+            .onChanged { model.paddle = min(0.9, max(0.1, $0.location.x / area.size.width)) }
+            .onEnded { if abs($0.translation.width) < 10 { model.serve += 1 } }) }
+    }
+    private var board: some View {
         Canvas { g, size in
             for i in bricks {
                 let r = rect(i)
@@ -848,7 +863,7 @@ struct Brick: View {
             g.fill(Path(ellipseIn: CGRect(x: ball.x * size.width - 5, y: ball.y * size.height - 5, width: 10, height: 10)), with: .color(.white))
         }
         .background(.black)
-        .overlay { if speed == .zero { Text(bricks.isEmpty ? "You win! Press centre" : "Press centre to serve").font(.headline).foregroundStyle(.white) } }
+        .overlay { if speed == .zero { Text(bricks.isEmpty ? "You win! Tap to play again" : "Tap or press centre to serve").font(.headline).foregroundStyle(.white) } }
         .onChange(of: model.serve) {
             guard speed == .zero else { return }
             if bricks.isEmpty { bricks = Set(0..<32) }
