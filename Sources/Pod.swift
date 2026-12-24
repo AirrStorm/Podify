@@ -10,7 +10,7 @@ import AudioToolbox
 }
 
 struct Row { var title: String; var art: String? = nil; var pin: String? = nil; var uri: String? = nil; var order = 0; var action: () async -> Void = {} }
-struct Screen { enum Kind { case list, flow, now, brick }; var title: String; var kind = Kind.list; var rows: [Row] = []; var index = 0 }
+struct Screen { enum Kind { case list, flow, now, brick, doom }; var title: String; var kind = Kind.list; var rows: [Row] = []; var index = 0 }
 struct Track { var name = "Nothing playing", artist = "", art = "", position = 0.0, duration = 1.0, playing = false, album = "", stamp = Date(), uri = ""
     var live: Double { playing ? min(duration, position + Date().timeIntervalSince(stamp) * 1000) : position } }
 struct PodError: LocalizedError { var errorDescription: String? }
@@ -344,6 +344,7 @@ struct NeedSpotify: Error {}
             Row(title: "Search") { self.searching = true },
             Row(title: "Up Next") { await self.upNext() },
             Row(title: "Brick") { self.paddle = 0.5; self.push(Screen(title: "Brick", kind: .brick)) },
+            Row(title: "Doom") { self.push(Screen(title: "Doom", kind: .doom)) },
             Row(title: "Customise") { self.customising = true },
             Row(title: "Shuffle On") { await self.command("shuffle?state=true") },
             Row(title: "Shuffle Off") { await self.command("shuffle?state=false") },
@@ -475,6 +476,7 @@ struct PodView: View {
                 case .flow: flow(s)
                 case .now: now
                 case .brick: Brick(model: model)
+                case .doom: DoomView { model.stack.removeLast() }
                 }
             }
         }
@@ -640,6 +642,7 @@ struct Wheel: View {
     @State private var started = Date()
     @State private var lastStep = Date()
     @State private var down = ""
+    @State private var held: [Int32] = []
     private let size = 290.0
 
     var body: some View {
@@ -664,6 +667,17 @@ struct Wheel: View {
         .gesture(DragGesture(minimumDistance: 0)
             .onChanged { v in
                 let c = size / 2
+                if model.stack.last?.kind == .doom {
+                    let x = v.location.x - c, y = v.location.y - c
+                    let zone = hypot(x, y) < 56 ? "mid" : abs(x) > abs(y) ? (x > 0 ? "next" : "prev") : (y < 0 ? "menu" : "play")
+                    if zone != down {
+                        held.forEach(releaseDoomKey)
+                        held = zone == "mid" ? [0xa3, 13] : [zone == "menu" ? 0xad : zone == "play" ? 0xaf : zone == "prev" ? 0xac : 0xae]
+                        held.forEach { pod_doom_key($0, 1) }
+                        down = zone
+                    }
+                    return
+                }
                 let angle = atan2(v.location.y - c, v.location.x - c) * 180 / .pi
                 guard let previous = last else {
                     last = angle; travelled = 0; pending = 0; started = Date()
@@ -688,6 +702,7 @@ struct Wheel: View {
             }
             .onEnded { v in
                 last = nil; down = ""
+                if !held.isEmpty { held.forEach(releaseDoomKey); held = []; return }
                 if travelled >= 10 { Task { await model.seek() }; return }
                 let x = v.location.x - size / 2, y = v.location.y - size / 2
                 let button = hypot(x, y) < 56 ? "mid" : abs(x) > abs(y) ? (x > 0 ? "next" : "prev") : (y < 0 ? "menu" : "play")

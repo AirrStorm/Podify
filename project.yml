@@ -1,15 +1,21 @@
 name: Pod
 options:
   bundleIdPrefix: com.personal
+  preGenCommand: bash fetch-doom.sh
 targets:
   Pod:
     type: application
     platform: iOS
     deploymentTarget: "17.0"
-    sources: [Sources]
+    sources:
+      - path: Sources
+      - path: Doom/freedoom1.wad
+        buildPhase: resources
     scheme: {}
     settings:
       SWIFT_VERSION: "5.0"
+      SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridge.h
+      OTHER_CFLAGS: "-w -Wno-implicit-function-declaration -Wno-incompatible-function-pointer-types -Wno-int-conversion"
       TARGETED_DEVICE_FAMILY: "1"
       ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
