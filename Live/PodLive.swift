@@ -7,8 +7,17 @@ import AppIntents
 
 struct Record: View {
     let tint: Color
+    let art: Data?
     var body: some View {
-        ZStack { Circle().fill(.black).overlay(Circle().stroke(.gray, lineWidth: 1)); Circle().fill(tint).padding(6); Circle().fill(.black).frame(width: 3, height: 3) }
+        GeometryReader { g in
+            ZStack {
+                Circle().fill(.black)
+                if let art, let image = UIImage(data: art) { Image(uiImage: image).resizable().clipShape(Circle()).padding(g.size.width * 0.09) }
+                else { Circle().fill(tint).padding(g.size.width * 0.14) }
+                Circle().stroke(.gray.opacity(0.6), lineWidth: 1)
+                Circle().fill(.black).frame(width: g.size.width * 0.14, height: g.size.width * 0.14)
+            }
+        }
     }
 }
 
@@ -41,26 +50,27 @@ struct PodIsland: Widget {
         ActivityConfiguration(for: PodAttributes.self) { c in
             VStack(spacing: 10) {
                 HStack(spacing: 12) {
-                    Record(tint: colour(c.state)).frame(width: 46, height: 46)
+                    Record(tint: colour(c.state), art: c.state.art).frame(width: 46, height: 46)
                     VStack(alignment: .leading) { Text(c.state.title).font(.headline); Text(c.state.artist).font(.subheadline).opacity(0.7) }.lineLimit(1)
                     Spacer()
                 }
                 Progress(s: c.state)
+                if c.isStale { Text("Open iPod to refresh").font(.caption).opacity(0.7) }
                 Controls(playing: c.state.playing)
             }.padding().foregroundStyle(.white).activityBackgroundTint(.black.opacity(0.85))
         } dynamicIsland: { c in
             DynamicIsland {
-                DynamicIslandExpandedRegion(.leading) { Record(tint: colour(c.state)).frame(width: 44, height: 44) }
+                DynamicIslandExpandedRegion(.leading) { Record(tint: colour(c.state), art: c.state.art).frame(width: 44, height: 44) }
                 DynamicIslandExpandedRegion(.center) {
                     VStack { Text(c.state.title).font(.headline); Text(c.state.artist).font(.caption).opacity(0.7) }.lineLimit(1)
                 }
                 DynamicIslandExpandedRegion(.bottom) { VStack(spacing: 8) { Progress(s: c.state); Controls(playing: c.state.playing) } }
             } compactLeading: {
-                Record(tint: colour(c.state)).frame(width: 22, height: 22)
+                Record(tint: colour(c.state), art: c.state.art).frame(width: 22, height: 22)
             } compactTrailing: {
                 Image(systemName: c.state.playing ? "waveform" : "pause.fill").foregroundStyle(colour(c.state))
             } minimal: {
-                Record(tint: colour(c.state)).frame(width: 22, height: 22)
+                Record(tint: colour(c.state), art: c.state.art).frame(width: 22, height: 22)
             }
         }
     }

@@ -6,6 +6,7 @@ struct PodAttributes: ActivityAttributes {
         var title: String, artist: String, playing: Bool
         var start: Date, end: Date
         var tint: [Double]
+        var art: Data?
     }
 }
 

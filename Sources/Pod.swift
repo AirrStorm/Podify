@@ -81,6 +81,25 @@ struct NeedSpotify: Error {}
 
     static let shared = Model()
     private var sent: PodAttributes.ContentState?
+    private var thumb: (url: String, data: Data?) = ("", nil)
+    @Published var skipped: Set<String> = []
+    /// Tiny cover for the island, which only accepts about 4 KB of data in total
+    private func smallCover() async -> Data? {
+        if thumb.url == track.art { return thumb.data }
+        let wanted = track.art
+        guard let url = URL(string: wanted), let (data, _) = try? await URLSession.shared.data(from: url), let image = UIImage(data: data) else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        var result: Data?
+        for side in [64.0, 48.0, 36.0] {
+            let small = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).jpegData(withCompressionQuality: 0.45) { _ in
+                image.draw(in: CGRect(x: 0, y: 0, width: side, height: side))
+            }
+            if small.count < 2300 { result = small; break }
+        }
+        thumb = (wanted, result)
+        return result
+    }
     func remote(_ what: String) async {
         await refresh()
         if what == "toggle" { await playPause() } else { await command(what, "POST") }
@@ -92,8 +111,8 @@ struct NeedSpotify: Error {}
         UIColor(themes[store.integer(forKey: "screenTheme") % themes.count].accent).getRed(&r, green: &g, blue: &b, alpha: &a)
         let start = track.stamp.addingTimeInterval(-track.position / 1000)
         let state = PodAttributes.ContentState(title: String(track.name.prefix(80)), artist: String(track.artist.prefix(60)), playing: track.playing,
-            start: start, end: start.addingTimeInterval(track.duration / 1000), tint: [r, g, b].map { Double($0) })
-        let content = ActivityContent(state: state, staleDate: nil)
+            start: start, end: start.addingTimeInterval(track.duration / 1000), tint: [r, g, b].map { Double($0) }, art: await smallCover())
+        let content = ActivityContent(state: state, staleDate: state.playing ? state.end.addingTimeInterval(5) : nil)
         if let live {
             if state != sent { await live.update(content); sent = state }
         } else if track.playing && UIApplication.shared.applicationState == .active {
@@ -151,6 +170,7 @@ struct NeedSpotify: Error {}
         }
         var request = URLRequest(url: URL(string: path.hasPrefix("http") ? path : "https://api.spotify.com/v1" + path)!)
         request.httpMethod = method
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
         if let body { request.httpBody = try JSONSerialization.data(withJSONObject: body) }
         let file = URL.cachesDirectory.appending(path: SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined())
@@ -222,6 +242,10 @@ struct NeedSpotify: Error {}
         let row = s.rows[i]
         if row.pin != nil { togglePin(i); return }
         guard let uri = row.uri else { return }
+        if s.title == "Up Next" {
+            if skipped.remove(uri) == nil { skipped.insert(uri); flash("Will be skipped", "forward.end") } else { flash("Back in the queue", "arrow.uturn.backward") }
+            return
+        }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         push(Screen(title: row.title, rows: [
             Row(title: "Add to Queue") { if await self.command("queue?uri=\(uri)", "POST") { self.stack.removeLast() } },
@@ -289,7 +313,7 @@ struct NeedSpotify: Error {}
     func upNext() async {
         do {
             let queue = try await api("/me/player/queue")["queue"] as? [JSON] ?? []
-            let rows = queue.map { Row(title: $0["name"] as? String ?? "") }
+            let rows = queue.map { Row(title: $0["name"] as? String ?? "", uri: $0["uri"] as? String) }
             push(Screen(title: "Up Next", rows: rows.isEmpty ? [Row(title: "Queue is empty")] : rows))
         } catch { message = error.localizedDescription }
     }
@@ -333,6 +357,7 @@ struct NeedSpotify: Error {}
         let mix = json["shuffle_state"] as? Bool ?? false, again = (json["repeat_state"] as? String ?? "off") != "off"
         if mix != shuffling { shuffling = mix }
         if again != repeating { repeating = again }
+        if new.playing, skipped.remove(new.uri) != nil { await command("next", "POST"); return }
         await updateIsland()
         await loadLyrics()
         await matchCover()
@@ -520,7 +545,7 @@ struct PodView: View {
             Button("Search") { Task { await model.search(words) } }
             Button("Cancel", role: .cancel) {}
         }
-        .onChange(of: phase) { if phase == .active { Task { await model.resume() } } }
+        .onChange(of: phase) { if phase == .active { Task { await model.resume(); await model.refresh() } } }
         .onAppear { UIDevice.current.isBatteryMonitoringEnabled = true }
         .onReceive(timer) { _ in Task { await model.refresh() } }
     }
@@ -577,7 +602,7 @@ struct PodView: View {
                         let on = n == s.index
                         HStack {
                             if model.pins.contains(s.rows[n].pin ?? "") { Image(systemName: "pin.fill").font(.caption) }
-                            Text(s.rows[n].title).lineLimit(1)
+                            Text(s.rows[n].title).lineLimit(1).strikethrough(s.title == "Up Next" && model.skipped.contains(s.rows[n].uri ?? ""))
                             Spacer()
                             if s.rows[n].title == "Shuffle" && model.stack.count == 1 { Text(model.shuffling ? "On" : "Off") }
                             else if s.rows[n].title == "Repeat" && model.stack.count == 1 { Text(model.repeating ? "On" : "Off") }

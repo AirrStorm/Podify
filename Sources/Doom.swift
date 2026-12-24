@@ -1,4 +1,5 @@
 import SwiftUI
+import AVFoundation
 
 /// Runs the game on its own thread, so that touches are never stuck waiting behind it.
 final class DoomEngine: ObservableObject {
@@ -6,9 +7,31 @@ final class DoomEngine: ObservableObject {
     @Published var frame: CGImage?
     var running = false
     private var thread: Thread?
+    private let audio = AVAudioEngine()
+    private var wired = false
+
+    private func startSound() {
+        // "Ambient" mixes with your music and follows the silent switch
+        try? AVAudioSession.sharedInstance().setCategory(.ambient)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        if !wired, let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1) {
+            let source = AVAudioSourceNode(format: format) { _, _, count, list -> OSStatus in
+                if let out = UnsafeMutableAudioBufferListPointer(list).first?.mData {
+                    pod_doom_audio(out.assumingMemoryBound(to: Float.self), Int32(count))
+                }
+                return noErr
+            }
+            wired = true
+            audio.attach(source)
+            audio.connect(source, to: audio.mainMixerNode, format: format)
+        }
+        if !audio.isRunning { try? audio.start() }
+    }
+    func stop() { running = false; audio.pause() }
 
     func start() {
         running = true
+        startSound()
         guard thread == nil, let wad = Bundle.main.path(forResource: "freedoom1", ofType: "wad") else { return }
         let t = Thread { [unowned self] in
             pod_doom_start(wad, URL.documentsDirectory.path())
@@ -46,7 +69,7 @@ struct DoomView: View {
             else { Text("Loading Doom…").foregroundStyle(.white) }
         }
         .onAppear { engine.start() }
-        .onDisappear { engine.running = false }
+        .onDisappear { engine.stop() }
     }
 }
 
