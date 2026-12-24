@@ -17,7 +17,7 @@ struct PodError: LocalizedError { var errorDescription: String? }
 typealias JSON = [String: Any]
 
 let redirect = "podipod://callback"
-struct Case { var name: String; var top: Color; var bottom: Color; var darkWheel = false }
+struct Case { var name: String; var top: Color; var bottom: Color; var darkWheel = false; var wheel: Color? = nil; var centre: Color? = nil; var label: Color? = nil }
 struct Theme { var name: String; var bg: Color; var fg: Color; var bar: Color; var accent: Color }
 func rgb(_ h: Int) -> Color { Color(red: Double(h >> 16) / 255, green: Double(h >> 8 & 255) / 255, blue: Double(h & 255) / 255) }
 let cases = [Case(name: "Silver", top: rgb(0xEEF0F2), bottom: rgb(0xB4B8BE)), Case(name: "Black", top: rgb(0x404247), bottom: rgb(0x0E0F11), darkWheel: true),
@@ -26,7 +26,12 @@ let cases = [Case(name: "Silver", top: rgb(0xEEF0F2), bottom: rgb(0xB4B8BE)), Ca
     Case(name: "Purple", top: rgb(0xC3A6EE), bottom: rgb(0x5E3A9E)), Case(name: "Special Red", top: rgb(0x2B2C30), bottom: rgb(0x08080A), darkWheel: false),
     Case(name: "Sunset", top: rgb(0xFFB36B), bottom: rgb(0x7B2A78)), Case(name: "Ocean", top: rgb(0x35D0BA), bottom: rgb(0x10306B), darkWheel: true),
     Case(name: "Space Grey", top: rgb(0x6E7075), bottom: rgb(0x2C2D31), darkWheel: true), Case(name: "Jet Black", top: rgb(0x141416), bottom: .black, darkWheel: true),
-    Case(name: "Wine", top: rgb(0x6B1426), bottom: rgb(0x1E050A), darkWheel: true), Case(name: "Deep Forest", top: rgb(0x1F4D35), bottom: rgb(0x07170F), darkWheel: true)]
+    Case(name: "Wine", top: rgb(0x6B1426), bottom: rgb(0x1E050A), darkWheel: true), Case(name: "Deep Forest", top: rgb(0x1F4D35), bottom: rgb(0x07170F), darkWheel: true),
+    Case(name: "Ice Blue", top: rgb(0xA8CBE4), bottom: rgb(0x5A89B4), centre: rgb(0x86AFD0)),
+    Case(name: "Red Wheel", top: rgb(0x2B2C2F), bottom: rgb(0x0B0B0C), darkWheel: true, wheel: rgb(0xC4251F), centre: rgb(0x151517), label: .white),
+    Case(name: "Flat Light", top: rgb(0xEAEBED), bottom: rgb(0xEAEBED), wheel: rgb(0xD7D9DD), centre: rgb(0xEAEBED), label: rgb(0x33363B)),
+    Case(name: "Flat Dark", top: rgb(0x101113), bottom: rgb(0x101113), darkWheel: true, wheel: rgb(0x26282C), centre: rgb(0x101113), label: rgb(0xD5D8DD)),
+    Case(name: "Match Cover", top: .gray, bottom: .black, darkWheel: true)]
 let themes = [Theme(name: "Classic", bg: .white, fg: .black, bar: rgb(0xD5D8DC), accent: rgb(0x1E6FE0)),
     Theme(name: "Dark", bg: rgb(0x111317), fg: .white, bar: rgb(0x2A2D33), accent: rgb(0x3D7BD9)),
     Theme(name: "Retro Green", bg: rgb(0xBFD1A0), fg: rgb(0x172410), bar: rgb(0xA9BD88), accent: rgb(0x344A22)),
@@ -200,6 +205,19 @@ struct NeedSpotify: Error {}
             } else { lyrics = [(-1, "No lyrics found")] }
         } catch { lyrics = [(-1, "Couldn't load lyrics")]; lyricsKey = "" }
     }
+    @Published var cover3 = Color.gray
+    private var coloured = ""
+    func matchCover() async {
+        guard track.art != coloured, let url = URL(string: track.art), let (data, _) = try? await URLSession.shared.data(from: url),
+              let image = UIImage(data: data)?.cgImage else { return }
+        coloured = track.art
+        var p = [UInt8](repeating: 0, count: 4)
+        p.withUnsafeMutableBytes { buffer in
+            CGContext(data: buffer.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?
+                .draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        }
+        cover3 = Color(red: Double(p[0]) / 255, green: Double(p[1]) / 255, blue: Double(p[2]) / 255)
+    }
     @Published var customising = false
     @Published var searching = false
     @Published var paddle = 0.5
@@ -260,6 +278,7 @@ struct NeedSpotify: Error {}
                       art: cover(item["album"] as? JSON) ?? "", position: json["progress_ms"] as? Double ?? 0,
                       duration: item["duration_ms"] as? Double ?? 1, playing: json["is_playing"] as? Bool ?? false, album: (item["album"] as? JSON)?["name"] as? String ?? "", uri: item["uri"] as? String ?? "")
         await loadLyrics()
+        await matchCover()
     }
     func cover(_ json: JSON?) -> String? { (json?["images"] as? [JSON])?.first?["url"] as? String }
 
@@ -361,7 +380,7 @@ struct NeedSpotify: Error {}
         case "menu": if stack.count > 1 { stack.removeLast() }
         case "next": await command("next", "POST")
         case "prev": await command("previous", "POST")
-        default: await command(track.playing ? "pause" : "play")
+        default: if stack.last?.title == "Up Next" { stack.removeLast() } else { await upNext() }
         }
     }
 }
@@ -404,18 +423,19 @@ struct PodView: View {
                 .background(Color.black, in: RoundedRectangle(cornerRadius: 14))
                 .shadow(color: .black.opacity(0.35), radius: 4, y: 2)
             Spacer()
-            Wheel(model: model, dark: shell.darkWheel != flipWheel, centre: shell.name == "Special Red" ? rgb(0xB3101F) : nil)
+            Wheel(model: model, dark: shell.darkWheel != flipWheel, centre: shell.name == "Special Red" ? rgb(0xB3101F) : shell.centre, ring: shell.wheel, label: shell.label)
             Spacer()
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             ZStack {
-                shade(shell.top, shell.bottom)
+                shade(shell.name == "Match Cover" ? model.cover3 : shell.top, shell.bottom)
                 if let photo = model.photo { Image(uiImage: photo).resizable().scaledToFill() }
                 LinearGradient(colors: [.white.opacity(0.35), .clear, .black.opacity(0.3)], startPoint: .topLeading, endPoint: .bottomTrailing)
             }.ignoresSafeArea()
         }
+        .statusBarHidden(true)
         .sheet(isPresented: $model.customising) {
             Customise(model: model)
                 .presentationDetents([.fraction(0.48), .large])
@@ -462,10 +482,12 @@ struct PodView: View {
     private func status(_ title: String) -> some View {
         let level = UIDevice.current.batteryLevel
         return HStack {
+            TimelineView(.everyMinute) { c in Text(c.date.formatted(date: .omitted, time: .shortened)) }
             Image(systemName: model.track.playing ? "play.fill" : "pause.fill").foregroundStyle(.blue)
             Spacer()
             Text(model.message.isEmpty ? title : model.message).lineLimit(2).multilineTextAlignment(.center)
             Spacer()
+            Text("\(Int(max(0, level) * 100))%")
             Image(systemName: level > 0.6 ? "battery.100percent" : level > 0.3 ? "battery.50percent" : "battery.25percent").foregroundStyle(.green)
         }
         .font(.footnote.bold()).padding(.horizontal, 8).frame(minHeight: 28)
@@ -610,6 +632,8 @@ struct Wheel: View {
     let model: Model
     let dark: Bool
     var centre: Color?
+    var ring: Color?
+    var label: Color?
     @State private var last: Double?
     @State private var travelled = 0.0
     @State private var pending = 0.0
@@ -620,12 +644,12 @@ struct Wheel: View {
 
     var body: some View {
         ZStack {
-            Circle().fill(dark ? shade(Color(white: 0.2), Color(white: 0.1)) : shade(.white, Color(white: 0.9)))
+            Circle().fill(ring.map { shade($0, $0) } ?? (dark ? shade(Color(white: 0.2), Color(white: 0.1)) : shade(.white, Color(white: 0.9))))
                 .shadow(color: .black.opacity(0.3), radius: 3, y: 2)
             Text("MENU").offset(y: -112)
             Image(systemName: "forward.end.alt.fill").offset(x: 112)
             Image(systemName: "backward.end.alt.fill").offset(x: -112)
-            Image(systemName: "playpause.fill").offset(y: 112)
+            Image(systemName: "list.bullet").offset(y: 112)
             Circle().fill(centre.map { shade($0, $0) } ?? (dark ? shade(Color(white: 0.12), Color(white: 0.3)) : shade(Color(white: 0.76), Color(white: 0.93))))
                 .overlay(Circle().stroke(.black.opacity(0.25), lineWidth: 1))
                 .frame(width: 112, height: 112)
@@ -634,7 +658,7 @@ struct Wheel: View {
                 .opacity(down.isEmpty ? 0 : 1)
         }
         .font(.system(size: 17, weight: .heavy))
-        .foregroundStyle(dark ? Color(white: 0.75) : Color(white: 0.55))
+        .foregroundStyle(label ?? (dark ? Color(white: 0.75) : Color(white: 0.55)))
         .frame(width: size, height: size)
         .contentShape(Circle())
         .gesture(DragGesture(minimumDistance: 0)
