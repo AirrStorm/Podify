@@ -11,8 +11,8 @@ final class DoomEngine: ObservableObject {
     private var wired = false
 
     private func startSound() {
-        // "Ambient" mixes with your music and follows the silent switch
-        try? AVAudioSession.sharedInstance().setCategory(.ambient)
+        // Mixes with your music
+        try? AVAudioSession.sharedInstance().setCategory(.playback, options: .mixWithOthers)
         try? AVAudioSession.sharedInstance().setActive(true)
         if !wired, let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1) {
             let source = AVAudioSourceNode(format: format) { _, _, count, list -> OSStatus in

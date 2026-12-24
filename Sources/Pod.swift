@@ -4,6 +4,7 @@ import AuthenticationServices
 import CryptoKit
 import AudioToolbox
 import ActivityKit
+import AVFoundation
 
 @main struct PodApp: App {
     init() { PodRemote.run = { await Model.shared.remote($0) }; URLCache.shared = URLCache(memoryCapacity: 50_000_000, diskCapacity: 300_000_000) }
@@ -81,6 +82,38 @@ struct NeedSpotify: Error {}
 
     static let shared = Model()
     private var sent: PodAttributes.ContentState?
+    private var silence: AVAudioPlayer?
+    private var watcher: Task<Void, Never>?
+    /// A silent sound stops iOS pausing the app, so it can keep checking what Spotify is playing
+    func stayAwake() {
+        guard store.object(forKey: "awake") as? Bool ?? true, loggedIn, watcher == nil, !Activity<PodAttributes>.activities.isEmpty else { return }
+        let audio = AVAudioSession.sharedInstance()
+        try? audio.setCategory(.playback, options: .mixWithOthers)
+        try? audio.setActive(true)
+        silence = try? AVAudioPlayer(data: Model.quiet)
+        silence?.numberOfLoops = -1
+        silence?.play()
+        watcher = Task {
+            var idle = 0
+            // gives up after about 10 minutes without music, to save battery
+            while !Task.isCancelled && idle < 150 {
+                if silence?.isPlaying == false { silence?.play() }
+                await refresh()
+                idle = track.playing ? 0 : idle + 1
+                try? await Task.sleep(for: .seconds(4))
+            }
+            if !Task.isCancelled { silence?.stop() }
+        }
+    }
+    func rest() { watcher?.cancel(); watcher = nil; silence?.stop() }
+    /// One second of silence as a WAV file
+    static let quiet: Data = {
+        func number(_ value: Int, _ bytes: Int) -> [UInt8] { (0..<bytes).map { UInt8((value >> ($0 * 8)) & 255) } }
+        var wav: [UInt8] = Array("RIFF".utf8) + number(8036, 4) + Array("WAVEfmt ".utf8) + number(16, 4)
+        wav += number(1, 2) + number(1, 2) + number(8000, 4) + number(8000, 4) + number(1, 2) + number(8, 2)
+        wav += Array("data".utf8) + number(8000, 4) + [UInt8](repeating: 128, count: 8000)
+        return Data(wav)
+    }()
     private var thumb: (url: String, data: Data?) = ("", nil)
     @Published var skipped: Set<String> = []
     /// Tiny cover for the island, which only accepts about 4 KB of data in total
@@ -545,9 +578,19 @@ struct PodView: View {
             Button("Search") { Task { await model.search(words) } }
             Button("Cancel", role: .cancel) {}
         }
-        .onChange(of: phase) { if phase == .active { Task { await model.resume(); await model.refresh() } } }
+        .onChange(of: phase) {
+            let inDoom = model.stack.last?.kind == .doom
+            if phase == .active {
+                model.rest()
+                if inDoom { DoomEngine.shared.start() }
+                Task { await model.resume(); await model.refresh() }
+            } else {
+                if inDoom { DoomEngine.shared.stop() }
+                model.stayAwake()
+            }
+        }
         .onAppear { UIDevice.current.isBatteryMonitoringEnabled = true }
-        .onReceive(timer) { _ in Task { await model.refresh() } }
+        .onReceive(timer) { _ in if phase == .active { Task { await model.refresh() } } }
     }
 
     @ViewBuilder private var screen: some View {
@@ -822,6 +865,7 @@ struct Customise: View {
     @AppStorage("darkWheel") private var flipWheel = false
     @AppStorage("clicks") private var clicks = true
     @AppStorage("island") private var island = true
+    @AppStorage("awake") private var awake = true
     @AppStorage("name") private var name = "iPod"
     @State private var picked: PhotosPickerItem?
     @State private var previewing = false
@@ -867,6 +911,7 @@ struct Customise: View {
                     Toggle("Cover Flow", isOn: $coverFlow)
                     Toggle("Click sounds", isOn: $clicks)
                     Toggle("Dynamic Island", isOn: $island)
+                    Toggle("Update in background", isOn: $awake)
                 }
             }
             .navigationTitle("Customise")

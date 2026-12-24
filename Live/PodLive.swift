@@ -48,16 +48,14 @@ struct Progress: View {
 struct PodIsland: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: PodAttributes.self) { c in
-            VStack(spacing: 10) {
-                HStack(spacing: 12) {
-                    Record(tint: colour(c.state), art: c.state.art).frame(width: 46, height: 46)
-                    VStack(alignment: .leading) { Text(c.state.title).font(.headline); Text(c.state.artist).font(.subheadline).opacity(0.7) }.lineLimit(1)
-                    Spacer()
-                }
-                Progress(s: c.state)
-                if c.isStale { Text("Open iPod to refresh").font(.caption).opacity(0.7) }
-                Controls(playing: c.state.playing)
-            }.padding().foregroundStyle(.white).activityBackgroundTint(.black.opacity(0.85))
+            HStack(spacing: 12) {
+                Record(tint: colour(c.state), art: c.state.art).frame(width: 40, height: 40)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(c.state.title).font(.subheadline.bold())
+                    Text(c.isStale ? "Open iPod to refresh" : c.state.artist).font(.caption).opacity(0.7)
+                    Progress(s: c.state)
+                }.lineLimit(1)
+            }.padding(12).foregroundStyle(.white).activityBackgroundTint(.black.opacity(0.85))
         } dynamicIsland: { c in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) { Record(tint: colour(c.state), art: c.state.art).frame(width: 44, height: 44) }
