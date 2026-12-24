@@ -7,9 +7,10 @@ import CryptoKit
     var body: some Scene { WindowGroup { PodView() } }
 }
 
-struct Row { var title: String; var art: String? = nil; var action: () async -> Void = {} }
+struct Row { var title: String; var art: String? = nil; var pin: String? = nil; var uri: String? = nil; var order = 0; var action: () async -> Void = {} }
 struct Screen { enum Kind { case list, flow, now }; var title: String; var kind = Kind.list; var rows: [Row] = []; var index = 0 }
-struct Track { var name = "Nothing playing", artist = "", art = "", position = 0.0, duration = 1.0, playing = false }
+struct Track { var name = "Nothing playing", artist = "", art = "", position = 0.0, duration = 1.0, playing = false, album = "", stamp = Date()
+    var live: Double { playing ? min(duration, position + Date().timeIntervalSince(stamp) * 1000) : position } }
 struct PodError: LocalizedError { var errorDescription: String? }
 typealias JSON = [String: Any]
 
@@ -21,13 +22,20 @@ let cases = [Case(name: "Silver", top: rgb(0xEEF0F2), bottom: rgb(0xB4B8BE)), Ca
     Case(name: "Blue", top: rgb(0x8CCBF0), bottom: rgb(0x2D75B5)), Case(name: "Pink", top: rgb(0xF9BFD6), bottom: rgb(0xD4497F)),
     Case(name: "Green", top: rgb(0xC9E89A), bottom: rgb(0x6A9E35)), Case(name: "Gold", top: rgb(0xF6E3AE), bottom: rgb(0xB8953F)),
     Case(name: "Purple", top: rgb(0xC3A6EE), bottom: rgb(0x5E3A9E)), Case(name: "Special Red", top: rgb(0x2B2C30), bottom: rgb(0x08080A), darkWheel: false),
-    Case(name: "Sunset", top: rgb(0xFFB36B), bottom: rgb(0x7B2A78)), Case(name: "Ocean", top: rgb(0x35D0BA), bottom: rgb(0x10306B), darkWheel: true)]
+    Case(name: "Sunset", top: rgb(0xFFB36B), bottom: rgb(0x7B2A78)), Case(name: "Ocean", top: rgb(0x35D0BA), bottom: rgb(0x10306B), darkWheel: true),
+    Case(name: "Space Grey", top: rgb(0x6E7075), bottom: rgb(0x2C2D31), darkWheel: true), Case(name: "Jet Black", top: rgb(0x141416), bottom: .black, darkWheel: true),
+    Case(name: "Wine", top: rgb(0x6B1426), bottom: rgb(0x1E050A), darkWheel: true), Case(name: "Deep Forest", top: rgb(0x1F4D35), bottom: rgb(0x07170F), darkWheel: true)]
 let themes = [Theme(name: "Classic", bg: .white, fg: .black, bar: rgb(0xD5D8DC), accent: rgb(0x1E6FE0)),
     Theme(name: "Dark", bg: rgb(0x111317), fg: .white, bar: rgb(0x2A2D33), accent: rgb(0x3D7BD9)),
     Theme(name: "Retro Green", bg: rgb(0xBFD1A0), fg: rgb(0x172410), bar: rgb(0xA9BD88), accent: rgb(0x344A22)),
     Theme(name: "Midnight", bg: rgb(0x0B1030), fg: rgb(0xDCE4FF), bar: rgb(0x1B2355), accent: rgb(0x7A5CFF)),
     Theme(name: "Rose", bg: rgb(0xFFF0F4), fg: rgb(0x4A1526), bar: rgb(0xF6CBD8), accent: rgb(0xD6336C)),
-    Theme(name: "Amber", bg: .black, fg: rgb(0xFFB000), bar: rgb(0x2A1D00), accent: rgb(0x8A5A00))]
+    Theme(name: "Amber", bg: .black, fg: rgb(0xFFB000), bar: rgb(0x2A1D00), accent: rgb(0x8A5A00)),
+    Theme(name: "OLED Black", bg: .black, fg: .white, bar: rgb(0x121212), accent: rgb(0x3A3A3C)),
+    Theme(name: "Graphite", bg: rgb(0x1C1C1E), fg: rgb(0xE5E5EA), bar: rgb(0x2C2C2E), accent: rgb(0x636366)),
+    Theme(name: "Blood Red", bg: rgb(0x14070A), fg: rgb(0xF5DADD), bar: rgb(0x2B0D12), accent: rgb(0xA3132B)),
+    Theme(name: "Forest Night", bg: rgb(0x07130D), fg: rgb(0xD5EBDD), bar: rgb(0x102519), accent: rgb(0x1F7A48)),
+    Theme(name: "Neon", bg: rgb(0x0A0014), fg: rgb(0x7DF9FF), bar: rgb(0x1C0633), accent: rgb(0xC0178C))]
 struct NeedSpotify: Error {}
 
 @MainActor final class Model: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
@@ -95,6 +103,89 @@ struct NeedSpotify: Error {}
         if status >= 400 { throw PodError(errorDescription: (json["error"] as? JSON)?["message"] as? String ?? "Spotify error \(status)") }
         return json
     }
+    @Published var pins = Set(UserDefaults.standard.stringArray(forKey: "pins") ?? [])
+    func pinnedFirst(_ rows: [Row]) -> [Row] {
+        rows.sorted { (pins.contains($0.pin ?? "") ? 0 : 1, $0.order) < (pins.contains($1.pin ?? "") ? 0 : 1, $1.order) }
+    }
+    func togglePin(_ index: Int) {
+        let top = stack.count - 1
+        guard stack[top].rows.indices.contains(index), let id = stack[top].rows[index].pin else { return }
+        if pins.remove(id) == nil { pins.insert(id); flash("Pinned", "pin.fill") } else { flash("Unpinned", "pin.slash") }
+        UserDefaults.standard.set(Array(pins), forKey: "pins")
+        stack[top].rows = pinnedFirst(stack[top].rows)
+        stack[top].index = stack[top].rows.firstIndex { $0.pin == id } ?? 0
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+    @Published var toast: (text: String, icon: String)?
+    @Published var showLyrics = false
+    @Published var lyrics: [(time: Double, text: String)] = []
+    private var lyricsKey = "", click: Task<Void, Never>?, toastTask: Task<Void, Never>?
+    func flash(_ text: String, _ icon: String) {
+        toast = (text, icon)
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        toastTask?.cancel()
+        toastTask = Task { try? await Task.sleep(for: .seconds(1.6)); if !Task.isCancelled { toast = nil } }
+    }
+    func announce(_ path: String) {
+        let known = [("queue", "Added to queue", "text.badge.plus"), ("next", "Next song", "forward.fill"), ("previous", "Previous song", "backward.fill"),
+            ("pause", "Paused", "pause.fill"), ("play", "Playing", "play.fill"), ("shuffle?state=true", "Shuffle on", "shuffle"), ("shuffle?state=false", "Shuffle off", "shuffle"),
+            ("repeat?state=context", "Repeat on", "repeat"), ("repeat?state=off", "Repeat off", "repeat"), ("seek", "Moved", "goforward")]
+        if let k = known.first(where: { path.hasPrefix($0.0) }) { flash(k.1, k.2) }
+    }
+    func centreClick() {
+        if let waiting = click {
+            waiting.cancel(); click = nil
+            showNow(); flash("Now Playing", "music.note")
+            return
+        }
+        click = Task {
+            try? await Task.sleep(for: .milliseconds(280))
+            if Task.isCancelled { return }
+            click = nil
+            await select()
+        }
+    }
+    func hold(_ index: Int? = nil) {
+        guard let s = stack.last else { return }
+        if s.kind == .now {
+            showLyrics.toggle(); flash(showLyrics ? "Lyrics on" : "Lyrics off", "quote.bubble")
+            Task { await loadLyrics() }
+            return
+        }
+        let i = index ?? s.index
+        guard s.rows.indices.contains(i) else { return }
+        let row = s.rows[i]
+        if row.pin != nil { togglePin(i); return }
+        guard let uri = row.uri else { return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        push(Screen(title: row.title, rows: [
+            Row(title: "Add to Queue") { if await self.command("queue?uri=\(uri)", "POST") { self.stack.removeLast() } },
+            Row(title: "Play Now") { self.stack.removeLast(); await row.action() }]))
+    }
+    func loadLyrics() async {
+        let t = track, key = t.name + t.artist
+        guard showLyrics, key != lyricsKey else { return }
+        lyricsKey = key
+        lyrics = [(-1, "Finding lyrics…")]
+        var url = URLComponents(string: "https://lrclib.net/api/search")!
+        url.queryItems = [URLQueryItem(name: "track_name", value: t.name), URLQueryItem(name: "artist_name", value: t.artist)]
+        do {
+            let (data, _) = try await URLSession.shared.data(from: url.url!)
+            let all = (try JSONSerialization.jsonObject(with: data)) as? [JSON] ?? []
+            let close = all.sorted { abs(($0["duration"] as? Double ?? 0) - t.duration / 1000) < abs(($1["duration"] as? Double ?? 0) - t.duration / 1000) }
+            if key != lyricsKey { return }
+            if let synced = close.compactMap({ $0["syncedLyrics"] as? String }).first {
+                lyrics = synced.split(separator: "\n").compactMap { line -> (time: Double, text: String)? in
+                    let parts = line.dropFirst().split(separator: "]", maxSplits: 1, omittingEmptySubsequences: false)
+                    let time = parts.first?.split(separator: ":") ?? []
+                    guard parts.count == 2, time.count == 2, let m = Double(time[0]), let sec = Double(time[1]) else { return nil }
+                    return ((m * 60 + sec) * 1000, parts[1].trimmingCharacters(in: .whitespaces))
+                }
+            } else if let plain = close.compactMap({ $0["plainLyrics"] as? String }).first {
+                lyrics = plain.split(separator: "\n").map { (-1, String($0)) }
+            } else { lyrics = [(-1, "No lyrics found")] }
+        } catch { lyrics = [(-1, "Couldn't load lyrics")]; lyricsKey = "" }
+    }
     var pending: (() async -> Void)?
     func phone() async throws -> String {
         let devices = try await api("/me/player/devices")["devices"] as? [JSON] ?? []
@@ -108,6 +199,7 @@ struct NeedSpotify: Error {}
                 let id = try await phone()
                 try await api("/me/player/\(path)\(path.contains("?") ? "&" : "?")device_id=\(id)", method, body: body)
                 message = ""
+                announce(path)
                 try? await Task.sleep(for: .milliseconds(500))
                 await refresh()
                 return true
@@ -129,7 +221,8 @@ struct NeedSpotify: Error {}
         guard loggedIn, let json = try? await api("/me/player"), let item = json["item"] as? JSON else { return }
         track = Track(name: item["name"] as? String ?? "", artist: (item["artists"] as? [JSON])?.first?["name"] as? String ?? "",
                       art: cover(item["album"] as? JSON) ?? "", position: json["progress_ms"] as? Double ?? 0,
-                      duration: item["duration_ms"] as? Double ?? 1, playing: json["is_playing"] as? Bool ?? false)
+                      duration: item["duration_ms"] as? Double ?? 1, playing: json["is_playing"] as? Bool ?? false, album: (item["album"] as? JSON)?["name"] as? String ?? "")
+        await loadLyrics()
     }
     func cover(_ json: JSON?) -> String? { (json?["images"] as? [JSON])?.first?["url"] as? String }
 
@@ -154,7 +247,7 @@ struct NeedSpotify: Error {}
             return Row(title: name, art: self.cover(a)) {
                 await self.load(name, "/albums/\(id)/tracks?limit=50") { t in
                     guard let track = t["uri"] as? String else { return nil }
-                    return Row(title: t["name"] as? String ?? "") { await self.play(["context_uri": uri, "offset": ["uri": track]]) }
+                    return Row(title: t["name"] as? String ?? "", uri: track) { await self.play(["context_uri": uri, "offset": ["uri": track]]) }
                 }
             }
         }
@@ -162,15 +255,20 @@ struct NeedSpotify: Error {}
     func playlists() async {
         await load("Playlists", "/me/playlists?limit=50", kind: flowKind) { p in
             guard let id = p["id"] as? String, let uri = p["uri"] as? String, let name = p["name"] as? String else { return nil }
-            return Row(title: name, art: self.cover(p)) {
+            return Row(title: name, art: self.cover(p), pin: id) {
                 let all = Row(title: "Play playlist", art: self.cover(p)) { await self.play(["context_uri": uri]) }
                 let before = self.stack.count
                 await self.load(name, "/playlists/\(id)/items?limit=50", kind: self.flowKind, first: [all]) { x in
                     guard let t = (x["item"] ?? x["track"]) as? JSON, let track = t["uri"] as? String else { return nil }
-                    return Row(title: t["name"] as? String ?? "", art: self.cover(t["album"] as? JSON)) { await self.play(["context_uri": uri, "offset": ["uri": track]]) }
+                    return Row(title: t["name"] as? String ?? "", art: self.cover(t["album"] as? JSON), uri: track) { await self.play(["context_uri": uri, "offset": ["uri": track]]) }
                 }
                 if self.stack.count == before { self.push(Screen(title: name, kind: self.flowKind, rows: [all])); self.message = "" }
             }
+        }
+        let top = stack.count - 1
+        if stack[top].title == "Playlists" {
+            for i in stack[top].rows.indices { stack[top].rows[i].order = i }
+            stack[top].rows = pinnedFirst(stack[top].rows)
         }
     }
     func liked() async {
@@ -179,7 +277,7 @@ struct NeedSpotify: Error {}
             guard let t = x["track"] as? JSON, let uri = t["uri"] as? String else { return nil }
             uris.append(uri)
             let n = uris.count - 1
-            return Row(title: t["name"] as? String ?? "", art: self.cover(t["album"] as? JSON)) { await self.play(["uris": Array(uris[n...].prefix(100))]) }
+            return Row(title: t["name"] as? String ?? "", art: self.cover(t["album"] as? JSON), uri: uri) { await self.play(["uris": Array(uris[n...].prefix(100))]) }
         }
     }
     func home() -> Screen {
@@ -199,7 +297,7 @@ struct NeedSpotify: Error {}
     func scroll(_ step: Int) {
         let top = stack.count - 1
         if stack[top].kind == .now {
-            track.position = min(track.duration, max(0, track.position + Double(step) * 5000))
+            track.position = min(track.duration, max(0, track.live + Double(step) * 5000)); track.stamp = Date()
             return
         }
         let count = max(1, stack[top].rows.count)
@@ -214,7 +312,7 @@ struct NeedSpotify: Error {}
     func press(_ button: String) async {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         switch button {
-        case "mid": await select()
+        case "mid": centreClick()
         case "menu": if stack.count > 1 { stack.removeLast() }
         case "next": await command("next", "POST")
         case "prev": await command("previous", "POST")
@@ -251,6 +349,14 @@ struct PodView: View {
                 .background(theme.bg).foregroundStyle(theme.fg)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay(shade(.white.opacity(0.18), .clear).frame(height: 90).frame(maxHeight: .infinity, alignment: .top).allowsHitTesting(false))
+                .overlay(alignment: .bottom) {
+                    if let t = model.toast {
+                        Label(t.text, systemImage: t.icon).font(.subheadline.bold()).foregroundStyle(.white)
+                            .padding(.horizontal, 14).padding(.vertical, 8).background(.black.opacity(0.85), in: Capsule()).padding(10)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+                .animation(.snappy, value: model.toast?.text)
                 .padding(7)
                 .background(Color.black, in: RoundedRectangle(cornerRadius: 14))
                 .shadow(color: .black.opacity(0.35), radius: 4, y: 2)
@@ -260,7 +366,7 @@ struct PodView: View {
             Menu {
                 Picker("iPod case", selection: $body_) { ForEach(cases.indices, id: \.self) { Text(cases[$0].name).tag($0) } }.pickerStyle(.menu)
                 Picker("Screen theme", selection: $screenTheme) { ForEach(themes.indices, id: \.self) { Text(themes[$0].name).tag($0) } }.pickerStyle(.menu)
-                Picker("Song screen", selection: $nowStyle) { Text("Classic").tag(0); Text("Big art").tag(1); Text("Vinyl").tag(2) }.pickerStyle(.menu)
+                Picker("Song screen", selection: $nowStyle) { Text("Classic").tag(0); Text("Big art").tag(1); Text("Vinyl").tag(2); Text("Cassette").tag(3); Text("Backdrop").tag(4) }.pickerStyle(.menu)
                 Toggle("Cover Flow", isOn: $coverFlow)
                 Toggle("Flip wheel colour", isOn: $flipWheel)
                 Button("Rename iPod") { renaming = true }
@@ -341,6 +447,7 @@ struct PodView: View {
                     ForEach(s.rows.indices, id: \.self) { n in
                         let on = n == s.index
                         HStack {
+                            if model.pins.contains(s.rows[n].pin ?? "") { Image(systemName: "pin.fill").font(.caption) }
                             Text(s.rows[n].title).lineLimit(1)
                             Spacer()
                             if on { Image(systemName: "chevron.right") }
@@ -348,6 +455,8 @@ struct PodView: View {
                         .font(.system(size: 16, weight: .bold)).padding(.horizontal, 8).frame(height: 32)
                         .foregroundStyle(on ? Color.white : theme.fg)
                         .background { if on { shade(theme.accent.opacity(0.75), theme.accent) } }
+                        .contentShape(Rectangle())
+                        .onLongPressGesture { model.hold(n) }
                         .id(n)
                     }
                 }
@@ -380,37 +489,85 @@ struct PodView: View {
                         .zIndex(Double(-abs(d)))
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity).clipped().animation(.snappy, value: s.index)
-            Text(s.rows[s.index].title).font(.headline).lineLimit(1).padding([.horizontal, .bottom], 10)
-        }.background(.black).foregroundStyle(.white)
+            HStack {
+                if model.pins.contains(s.rows[s.index].pin ?? "") { Image(systemName: "pin.fill") }
+                Text(s.rows[s.index].title).font(.headline).lineLimit(1)
+            }.padding([.horizontal, .bottom], 10)
+        }.contentShape(Rectangle()).onLongPressGesture { model.hold(s.index) }.background(.black).foregroundStyle(.white)
     }
     private var now: some View {
-        let t = model.track
-        let fraction = min(1, max(0, t.position / max(1, t.duration)))
+        TimelineView(.periodic(from: .now, by: 0.3)) { _ in nowContent }
+    }
+    private func reel(_ tape: CGFloat, _ angle: Double) -> some View {
+        ZStack {
+            Circle().fill(rgb(0x3B2417)).frame(width: tape, height: tape)
+            Circle().fill(.white).frame(width: 30, height: 30)
+            ForEach(0..<3, id: \.self) { Capsule().fill(.black).frame(width: 4, height: 26).rotationEffect(.degrees(Double($0) * 60 + angle)) }
+        }.frame(width: 80, height: 80)
+    }
+    private var nowContent: some View {
+        let t = model.track, position = t.live
+        let fraction = min(1, max(0, position / max(1, t.duration)))
         let info = VStack(spacing: 4) {
             Text(t.name).font(.headline).lineLimit(2)
             Text(t.artist).font(.subheadline.bold()).opacity(0.6).lineLimit(1)
         }.multilineTextAlignment(.center)
         return VStack(spacing: 8) {
             Group {
-                if nowStyle == 1 {
+                if model.showLyrics {
+                    lyricsView(position)
+                } else if nowStyle == 1 || nowStyle == 4 {
                     VStack(spacing: 8) { art(t.art, 160).shadow(radius: 6); info }
                 } else if nowStyle == 2 {
                     VStack(spacing: 8) {
                         ZStack {
                             Circle().fill(.black).frame(width: 164, height: 164)
-                            art(t.art, 106).clipShape(Circle()).rotationEffect(.degrees(t.position / 25)).animation(.linear(duration: 3), value: t.position)
+                            art(t.art, 106).clipShape(Circle()).rotationEffect(.degrees(position / 25))
                             Circle().fill(theme.bg).frame(width: 12, height: 12)
+                            Capsule().fill(.gray).frame(width: 7, height: 110)
+                                .rotationEffect(.degrees(8 + fraction * 28), anchor: .top).offset(x: 92, y: -28)
                         }
                         info
+                    }
+                } else if nowStyle == 3 {
+                    VStack(spacing: 8) {
+                        VStack(spacing: 6) {
+                            info.foregroundStyle(.black).padding(6).frame(maxWidth: .infinity).background(rgb(0xF2E6C9))
+                            HStack(spacing: 34) { reel(80 - 42 * fraction, position / 12); reel(38 + 42 * fraction, position / 12) }
+                        }.padding(10).background(rgb(0x55575E), in: RoundedRectangle(cornerRadius: 12))
                     }
                 } else {
                     HStack(spacing: 14) { mirrored(t.art, 130).rotation3DEffect(.degrees(14), axis: (x: 0, y: 1, z: 0)); info }
                 }
             }.frame(maxHeight: .infinity)
             ProgressView(value: fraction).tint(theme.accent)
-            HStack { Text(clock(t.position)); Spacer(); Text("-" + clock(max(0, t.duration - t.position))) }
+            HStack { Text(clock(position)); Spacer(); Text("-" + clock(max(0, t.duration - position))) }
                 .font(.caption.bold()).monospacedDigit()
-        }.padding(12)
+        }
+        .padding(12)
+        .foregroundStyle(nowStyle == 4 ? Color.white : theme.fg)
+        .background {
+            if nowStyle == 4 {
+                AsyncImage(url: URL(string: t.art)) { $0.resizable().scaledToFill() } placeholder: { Color.black }
+                    .blur(radius: 24).overlay(Color.black.opacity(0.45))
+            }
+        }
+        .clipped()
+    }
+    private func lyricsView(_ position: Double) -> some View {
+        let current = model.lyrics.lastIndex(where: { $0.time >= 0 && $0.time <= position }) ?? 0
+        return ScrollViewReader { proxy in
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 8) {
+                    ForEach(model.lyrics.indices, id: \.self) { n in
+                        let timed = model.lyrics[n].time >= 0
+                        Text(model.lyrics[n].text).font(.system(size: 17, weight: .bold)).multilineTextAlignment(.center)
+                            .opacity(!timed || n == current ? 1 : 0.35).frame(maxWidth: .infinity).id(n)
+                    }
+                }
+            }
+            .onChange(of: current) { withAnimation { proxy.scrollTo(current, anchor: .center) } }
+        }
     }
 }
 
@@ -422,6 +579,7 @@ struct Wheel: View {
     @State private var travelled = 0.0
     @State private var pending = 0.0
     @State private var started = Date()
+    @State private var lastStep = Date()
     private let size = 290.0
 
     var body: some View {
@@ -454,7 +612,9 @@ struct Wheel: View {
                 while abs(pending) >= 20 {
                     let step = pending > 0 ? 1 : -1
                     pending -= Double(step) * 20
-                    model.scroll(step)
+                    let gap = Date().timeIntervalSince(lastStep); lastStep = Date()
+                    let long = (model.stack.last?.rows.count ?? 0) > 20
+                    model.scroll(long ? step * (gap < 0.04 ? 5 : gap < 0.09 ? 2 : 1) : step)
                 }
             }
             .onEnded { v in
@@ -462,6 +622,7 @@ struct Wheel: View {
                 if travelled >= 10 { Task { await model.seek() }; return }
                 let x = v.location.x - size / 2, y = v.location.y - size / 2
                 let button = hypot(x, y) < 56 ? "mid" : abs(x) > abs(y) ? (x > 0 ? "next" : "prev") : (y < 0 ? "menu" : "play")
+                if button == "mid" && Date().timeIntervalSince(started) > 0.5 { model.hold(); return }
                 if button == "menu" && Date().timeIntervalSince(started) > 0.6 { model.stack = [model.home()]; return }
                 Task { await model.press(button) }
             })
