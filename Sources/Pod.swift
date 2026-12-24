@@ -2,14 +2,16 @@ import SwiftUI
 import PhotosUI
 import AuthenticationServices
 import CryptoKit
+import AudioToolbox
 
 @main struct PodApp: App {
+    init() { URLCache.shared = URLCache(memoryCapacity: 50_000_000, diskCapacity: 300_000_000) }
     var body: some Scene { WindowGroup { PodView() } }
 }
 
 struct Row { var title: String; var art: String? = nil; var pin: String? = nil; var uri: String? = nil; var order = 0; var action: () async -> Void = {} }
-struct Screen { enum Kind { case list, flow, now }; var title: String; var kind = Kind.list; var rows: [Row] = []; var index = 0 }
-struct Track { var name = "Nothing playing", artist = "", art = "", position = 0.0, duration = 1.0, playing = false, album = "", stamp = Date()
+struct Screen { enum Kind { case list, flow, now, brick }; var title: String; var kind = Kind.list; var rows: [Row] = []; var index = 0 }
+struct Track { var name = "Nothing playing", artist = "", art = "", position = 0.0, duration = 1.0, playing = false, album = "", stamp = Date(), uri = ""
     var live: Double { playing ? min(duration, position + Date().timeIntervalSince(stamp) * 1000) : position } }
 struct PodError: LocalizedError { var errorDescription: String? }
 typealias JSON = [String: Any]
@@ -92,14 +94,26 @@ struct NeedSpotify: Error {}
 
     // MARK: Web API
     @discardableResult func api(_ path: String, _ method: String = "GET", body: JSON? = nil) async throws -> JSON {
-        if Date() > expires { try await grant(["grant_type": "refresh_token", "refresh_token": store.string(forKey: "refresh") ?? ""]) }
+        if Date() > expires {
+            do { try await grant(["grant_type": "refresh_token", "refresh_token": store.string(forKey: "refresh") ?? ""]) }
+            catch is URLError {}
+        }
         var request = URLRequest(url: URL(string: path.hasPrefix("http") ? path : "https://api.spotify.com/v1" + path)!)
         request.httpMethod = method
         request.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
         if let body { request.httpBody = try JSONSerialization.data(withJSONObject: body) }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let file = URL.cachesDirectory.appending(path: SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined())
+        let keep = method == "GET" && !path.contains("/me/player")
+        let data: Data, status: Int
+        do {
+            let (fresh, response) = try await URLSession.shared.data(for: request)
+            data = fresh; status = (response as! HTTPURLResponse).statusCode
+            if keep && status == 200 { try? fresh.write(to: file) }
+        } catch {
+            guard keep, let saved = try? Data(contentsOf: file) else { throw error }
+            data = saved; status = 200
+        }
         let json = (try? JSONSerialization.jsonObject(with: data)) as? JSON ?? [:]
-        let status = (response as! HTTPURLResponse).statusCode
         if status >= 400 { throw PodError(errorDescription: (json["error"] as? JSON)?["message"] as? String ?? "Spotify error \(status)") }
         return json
     }
@@ -127,12 +141,12 @@ struct NeedSpotify: Error {}
         toastTask = Task { try? await Task.sleep(for: .seconds(1.6)); if !Task.isCancelled { toast = nil } }
     }
     func announce(_ path: String) {
-        let known = [("queue", "Added to queue", "text.badge.plus"), ("next", "Next song", "forward.fill"), ("previous", "Previous song", "backward.fill"),
-            ("pause", "Paused", "pause.fill"), ("play", "Playing", "play.fill"), ("shuffle?state=true", "Shuffle on", "shuffle"), ("shuffle?state=false", "Shuffle off", "shuffle"),
-            ("repeat?state=context", "Repeat on", "repeat"), ("repeat?state=off", "Repeat off", "repeat"), ("seek", "Moved", "goforward")]
+        let known = [("queue", "Added to queue", "text.badge.plus"), ("shuffle?state=true", "Shuffle on", "shuffle"), ("shuffle?state=false", "Shuffle off", "shuffle"),
+            ("repeat?state=context", "Repeat on", "repeat"), ("repeat?state=off", "Repeat off", "repeat")]
         if let k = known.first(where: { path.hasPrefix($0.0) }) { flash(k.1, k.2) }
     }
     func centreClick() {
+        if stack.last?.kind == .brick { serve += 1; return }
         if let waiting = click {
             waiting.cancel(); click = nil
             showNow(); flash("Now Playing", "music.note")
@@ -186,6 +200,29 @@ struct NeedSpotify: Error {}
             } else { lyrics = [(-1, "No lyrics found")] }
         } catch { lyrics = [(-1, "Couldn't load lyrics")]; lyricsKey = "" }
     }
+    @Published var customising = false
+    @Published var searching = false
+    @Published var paddle = 0.5
+    @Published var serve = 0
+    func playPause() async { await command(track.playing ? "pause" : "play") }
+    func search(_ words: String) async {
+        let q = words.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+        do {
+            let found = (try await api("/search?type=track&limit=10&q=\(q)")["tracks"] as? JSON)?["items"] as? [JSON] ?? []
+            let rows = found.compactMap { t -> Row? in
+                guard let uri = t["uri"] as? String else { return nil }
+                return Row(title: "\(t["name"] as? String ?? "") – \((t["artists"] as? [JSON])?.first?["name"] as? String ?? "")", uri: uri) { await self.play(["uris": [uri]]) }
+            }
+            push(Screen(title: "Results", rows: rows.isEmpty ? [Row(title: "Nothing found")] : rows))
+        } catch { message = error.localizedDescription }
+    }
+    func upNext() async {
+        do {
+            let queue = try await api("/me/player/queue")["queue"] as? [JSON] ?? []
+            let rows = queue.map { Row(title: $0["name"] as? String ?? "") }
+            push(Screen(title: "Up Next", rows: rows.isEmpty ? [Row(title: "Queue is empty")] : rows))
+        } catch { message = error.localizedDescription }
+    }
     var pending: (() async -> Void)?
     func phone() async throws -> String {
         let devices = try await api("/me/player/devices")["devices"] as? [JSON] ?? []
@@ -221,7 +258,7 @@ struct NeedSpotify: Error {}
         guard loggedIn, let json = try? await api("/me/player"), let item = json["item"] as? JSON else { return }
         track = Track(name: item["name"] as? String ?? "", artist: (item["artists"] as? [JSON])?.first?["name"] as? String ?? "",
                       art: cover(item["album"] as? JSON) ?? "", position: json["progress_ms"] as? Double ?? 0,
-                      duration: item["duration_ms"] as? Double ?? 1, playing: json["is_playing"] as? Bool ?? false, album: (item["album"] as? JSON)?["name"] as? String ?? "")
+                      duration: item["duration_ms"] as? Double ?? 1, playing: json["is_playing"] as? Bool ?? false, album: (item["album"] as? JSON)?["name"] as? String ?? "", uri: item["uri"] as? String ?? "")
         await loadLyrics()
     }
     func cover(_ json: JSON?) -> String? { (json?["images"] as? [JSON])?.first?["url"] as? String }
@@ -285,6 +322,10 @@ struct NeedSpotify: Error {}
             Row(title: "Playlists") { await self.playlists() },
             Row(title: "Liked Songs") { await self.liked() },
             Row(title: "Albums") { await self.albums() },
+            Row(title: "Search") { self.searching = true },
+            Row(title: "Up Next") { await self.upNext() },
+            Row(title: "Brick") { self.paddle = 0.5; self.push(Screen(title: "Brick", kind: .brick)) },
+            Row(title: "Customise") { self.customising = true },
             Row(title: "Shuffle On") { await self.command("shuffle?state=true") },
             Row(title: "Shuffle Off") { await self.command("shuffle?state=false") },
             Row(title: "Repeat All") { await self.command("repeat?state=context") },
@@ -296,17 +337,21 @@ struct NeedSpotify: Error {}
     // MARK: Wheel
     func scroll(_ step: Int) {
         let top = stack.count - 1
+        if stack[top].kind == .brick { paddle = min(0.9, max(0.1, paddle + Double(step) * 0.09)); return }
         if stack[top].kind == .now {
             track.position = min(track.duration, max(0, track.live + Double(step) * 5000)); track.stamp = Date()
             return
         }
         let count = max(1, stack[top].rows.count)
         let new = (stack[top].index + step + count) % count
-        if new != stack[top].index { stack[top].index = new; UISelectionFeedbackGenerator().selectionChanged() }
+        if new != stack[top].index { stack[top].index = new; UISelectionFeedbackGenerator().selectionChanged()
+            if UserDefaults.standard.object(forKey: "clicks") as? Bool ?? true { AudioServicesPlaySystemSound(1104) } }
     }
     func seek() async { if stack.last?.kind == .now { await command("seek?position_ms=\(Int(track.position))") } }
     func select() async {
+        if stack.last?.kind == .now { await playPause(); return }
         guard let s = stack.last, s.rows.indices.contains(s.index) else { return }
+        if let uri = s.rows[s.index].uri, uri == track.uri { await playPause(); return }
         await s.rows[s.index].action()
     }
     func press(_ button: String) async {
@@ -335,9 +380,7 @@ struct PodView: View {
     @AppStorage("name") private var name = "iPod"
     @AppStorage("client") private var client = ""
     @Environment(\.scenePhase) private var phase
-    @State private var picked: PhotosPickerItem?
-    @State private var picking = false
-    @State private var renaming = false
+    @State private var words = ""
     private var theme: Theme { themes[screenTheme % themes.count] }
     private var shell: Case { cases[body_ % cases.count] }
     private let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
@@ -363,18 +406,6 @@ struct PodView: View {
             Spacer()
             Wheel(model: model, dark: shell.darkWheel != flipWheel, centre: shell.name == "Special Red" ? rgb(0xB3101F) : nil)
             Spacer()
-            Menu {
-                Picker("iPod case", selection: $body_) { ForEach(cases.indices, id: \.self) { Text(cases[$0].name).tag($0) } }.pickerStyle(.menu)
-                Picker("Screen theme", selection: $screenTheme) { ForEach(themes.indices, id: \.self) { Text(themes[$0].name).tag($0) } }.pickerStyle(.menu)
-                Picker("Song screen", selection: $nowStyle) { Text("Classic").tag(0); Text("Big art").tag(1); Text("Vinyl").tag(2); Text("Cassette").tag(3); Text("Backdrop").tag(4) }.pickerStyle(.menu)
-                Toggle("Cover Flow", isOn: $coverFlow)
-                Toggle("Flip wheel colour", isOn: $flipWheel)
-                Button("Rename iPod") { renaming = true }
-                Button("Choose photo") { picking = true }
-                Button("Remove photo") { model.photo = nil; try? FileManager.default.removeItem(at: Model.photoURL) }
-            } label: {
-                Image(systemName: "paintpalette.fill").font(.title3).padding(10).background(.thinMaterial, in: Circle())
-            }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -385,19 +416,19 @@ struct PodView: View {
                 LinearGradient(colors: [.white.opacity(0.35), .clear, .black.opacity(0.3)], startPoint: .topLeading, endPoint: .bottomTrailing)
             }.ignoresSafeArea()
         }
-        .alert("Rename iPod", isPresented: $renaming) { TextField("Name", text: $name) }
+        .sheet(isPresented: $model.customising) {
+            Customise(model: model)
+                .presentationDetents([.fraction(0.48), .large])
+                .presentationBackgroundInteraction(.enabled(upThrough: .fraction(0.48)))
+        }
+        .alert("Search Spotify", isPresented: $model.searching) {
+            TextField("Song or artist", text: $words)
+            Button("Search") { Task { await model.search(words) } }
+            Button("Cancel", role: .cancel) {}
+        }
         .onChange(of: phase) { if phase == .active { Task { await model.resume() } } }
-        .photosPicker(isPresented: $picking, selection: $picked, matching: .images)
         .onAppear { UIDevice.current.isBatteryMonitoringEnabled = true }
         .onReceive(timer) { _ in Task { await model.refresh() } }
-        .onChange(of: picked) {
-            Task {
-                if let data = try? await picked?.loadTransferable(type: Data.self), let image = UIImage(data: data) {
-                    model.photo = image
-                    try? image.jpegData(compressionQuality: 0.8)?.write(to: Model.photoURL)
-                }
-            }
-        }
     }
 
     @ViewBuilder private var screen: some View {
@@ -423,6 +454,7 @@ struct PodView: View {
                     } else { list(s) }
                 case .flow: flow(s)
                 case .now: now
+                case .brick: Brick(model: model)
                 }
             }
         }
@@ -496,7 +528,10 @@ struct PodView: View {
         }.contentShape(Rectangle()).onLongPressGesture { model.hold(s.index) }.background(.black).foregroundStyle(.white)
     }
     private var now: some View {
-        TimelineView(.periodic(from: .now, by: 0.3)) { _ in nowContent }
+        Group {
+            if nowStyle == 2 && !model.showLyrics { TimelineView(.animation(paused: !model.track.playing)) { _ in nowContent } }
+            else { TimelineView(.periodic(from: .now, by: 0.3)) { _ in nowContent } }
+        }
     }
     private func reel(_ tape: CGFloat, _ angle: Double) -> some View {
         ZStack {
@@ -522,7 +557,7 @@ struct PodView: View {
                     VStack(spacing: 8) {
                         ZStack {
                             Circle().fill(.black).frame(width: 164, height: 164)
-                            art(t.art, 106).clipShape(Circle()).rotationEffect(.degrees(position / 25))
+                            art(t.art, 106).clipShape(Circle()).rotationEffect(.degrees((position * 0.2).truncatingRemainder(dividingBy: 360)))
                             Circle().fill(theme.bg).frame(width: 12, height: 12)
                             Capsule().fill(.gray).frame(width: 7, height: 110)
                                 .rotationEffect(.degrees(8 + fraction * 28), anchor: .top).offset(x: 92, y: -28)
@@ -580,6 +615,7 @@ struct Wheel: View {
     @State private var pending = 0.0
     @State private var started = Date()
     @State private var lastStep = Date()
+    @State private var down = ""
     private let size = 290.0
 
     var body: some View {
@@ -593,6 +629,9 @@ struct Wheel: View {
             Circle().fill(centre.map { shade($0, $0) } ?? (dark ? shade(Color(white: 0.12), Color(white: 0.3)) : shade(Color(white: 0.76), Color(white: 0.93))))
                 .overlay(Circle().stroke(.black.opacity(0.25), lineWidth: 1))
                 .frame(width: 112, height: 112)
+            Circle().fill(.gray.opacity(0.35)).frame(width: down == "mid" ? 112 : 70, height: down == "mid" ? 112 : 70)
+                .offset(x: down == "next" ? 112 : down == "prev" ? -112 : 0, y: down == "menu" ? -112 : down == "play" ? 112 : 0)
+                .opacity(down.isEmpty ? 0 : 1)
         }
         .font(.system(size: 17, weight: .heavy))
         .foregroundStyle(dark ? Color(white: 0.75) : Color(white: 0.55))
@@ -602,13 +641,19 @@ struct Wheel: View {
             .onChanged { v in
                 let c = size / 2
                 let angle = atan2(v.location.y - c, v.location.x - c) * 180 / .pi
-                guard let previous = last else { last = angle; travelled = 0; pending = 0; started = Date(); return }
+                guard let previous = last else {
+                    last = angle; travelled = 0; pending = 0; started = Date()
+                    let x = v.location.x - c, y = v.location.y - c
+                    down = hypot(x, y) < 56 ? "mid" : abs(x) > abs(y) ? (x > 0 ? "next" : "prev") : (y < 0 ? "menu" : "play")
+                    return
+                }
                 var delta = angle - previous
                 if delta > 180 { delta -= 360 }
                 if delta < -180 { delta += 360 }
                 last = angle
                 if hypot(v.startLocation.x - c, v.startLocation.y - c) < 56 { return }
                 travelled += abs(delta); pending += delta
+                if travelled >= 10 { down = "" }
                 while abs(pending) >= 20 {
                     let step = pending > 0 ? 1 : -1
                     pending -= Double(step) * 20
@@ -618,7 +663,7 @@ struct Wheel: View {
                 }
             }
             .onEnded { v in
-                last = nil
+                last = nil; down = ""
                 if travelled >= 10 { Task { await model.seek() }; return }
                 let x = v.location.x - size / 2, y = v.location.y - size / 2
                 let button = hypot(x, y) < 56 ? "mid" : abs(x) > abs(y) ? (x > 0 ? "next" : "prev") : (y < 0 ? "menu" : "play")
@@ -626,5 +671,96 @@ struct Wheel: View {
                 if button == "menu" && Date().timeIntervalSince(started) > 0.6 { model.stack = [model.home()]; return }
                 Task { await model.press(button) }
             })
+    }
+}
+
+struct Customise: View {
+    @ObservedObject var model: Model
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("body") private var body_ = 0
+    @AppStorage("screenTheme") private var screenTheme = 0
+    @AppStorage("nowStyle") private var nowStyle = 0
+    @AppStorage("flow") private var coverFlow = true
+    @AppStorage("darkWheel") private var flipWheel = false
+    @AppStorage("clicks") private var clicks = true
+    @AppStorage("name") private var name = "iPod"
+    @State private var picked: PhotosPickerItem?
+    @State private var previewing = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("iPod") {
+                    TextField("Name", text: $name)
+                    Picker("Case", selection: $body_) { ForEach(cases.indices, id: \.self) { Text(cases[$0].name).tag($0) } }
+                    Toggle("Flip wheel colour", isOn: $flipWheel)
+                    PhotosPicker("Choose background photo", selection: $picked, matching: .images)
+                    Button("Remove photo") { model.photo = nil; try? FileManager.default.removeItem(at: Model.photoURL) }
+                }
+                Section("Screen") {
+                    Picker("Theme", selection: $screenTheme) { ForEach(themes.indices, id: \.self) { Text(themes[$0].name).tag($0) } }
+                    Picker("Song screen", selection: $nowStyle) {
+                        Text("Classic").tag(0); Text("Big art").tag(1); Text("Vinyl").tag(2); Text("Cassette").tag(3); Text("Backdrop").tag(4)
+                    }
+                    Toggle("Cover Flow", isOn: $coverFlow)
+                    Toggle("Click sounds", isOn: $clicks)
+                }
+            }
+            .navigationTitle("Customise")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Done") { dismiss() } }
+        }
+        .onChange(of: nowStyle) {
+            if model.stack.last?.kind != .now { model.showNow(); previewing = true }
+            model.showLyrics = false
+        }
+        .onDisappear { if previewing && model.stack.last?.kind == .now { model.stack.removeLast() } }
+        .onChange(of: picked) {
+            Task {
+                if let data = try? await picked?.loadTransferable(type: Data.self), let image = UIImage(data: data) {
+                    model.photo = image
+                    try? image.jpegData(compressionQuality: 0.8)?.write(to: Model.photoURL)
+                }
+            }
+        }
+    }
+}
+
+struct Brick: View {
+    @ObservedObject var model: Model
+    @State private var ball = CGPoint(x: 0.5, y: 0.85)
+    @State private var speed = CGVector.zero
+    @State private var bricks = Set(0..<32)
+    private let timer = Timer.publish(every: 1.0 / 60, on: .main, in: .common).autoconnect()
+    private func rect(_ i: Int) -> CGRect { CGRect(x: Double(i % 8) / 8, y: 0.08 + Double(i / 8) * 0.07, width: 0.115, height: 0.055) }
+
+    var body: some View {
+        Canvas { g, size in
+            for i in bricks {
+                let r = rect(i)
+                g.fill(Path(CGRect(x: r.minX * size.width, y: r.minY * size.height, width: r.width * size.width, height: r.height * size.height)), with: .color([Color.red, .orange, .green, .blue][i / 8]))
+            }
+            g.fill(Path(CGRect(x: (model.paddle - 0.1) * size.width, y: 0.92 * size.height, width: 0.2 * size.width, height: 7)), with: .color(.white))
+            g.fill(Path(ellipseIn: CGRect(x: ball.x * size.width - 5, y: ball.y * size.height - 5, width: 10, height: 10)), with: .color(.white))
+        }
+        .background(.black)
+        .overlay { if speed == .zero { Text(bricks.isEmpty ? "You win! Press centre" : "Press centre to serve").font(.headline).foregroundStyle(.white) } }
+        .onChange(of: model.serve) {
+            guard speed == .zero else { return }
+            if bricks.isEmpty { bricks = Set(0..<32) }
+            speed = CGVector(dx: 0.007, dy: -0.01)
+        }
+        .onReceive(timer) { _ in
+            guard speed != .zero else { ball = CGPoint(x: model.paddle, y: 0.88); return }
+            ball.x += speed.dx; ball.y += speed.dy
+            if ball.x < 0.02 { speed.dx = abs(speed.dx) }
+            if ball.x > 0.98 { speed.dx = -abs(speed.dx) }
+            if ball.y < 0.02 { speed.dy = abs(speed.dy) }
+            if speed.dy > 0 && ball.y > 0.9 && ball.y < 0.94 && abs(ball.x - model.paddle) < 0.12 {
+                speed.dy = -abs(speed.dy); speed.dx = (ball.x - model.paddle) * 0.1
+            }
+            if let hit = bricks.first(where: { rect($0).contains(ball) }) { bricks.remove(hit); speed.dy = -speed.dy }
+            if ball.y > 1 || bricks.isEmpty { speed = .zero }
+        }
     }
 }
