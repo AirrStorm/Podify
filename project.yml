@@ -9,12 +9,9 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: Sources
-      - path: Shared
       - path: Doom/freedoom1.wad
         buildPhase: resources
     scheme: {}
-    dependencies:
-      - target: PodLive
     settings:
       SWIFT_VERSION: "5.0"
       SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridge.h
@@ -25,23 +22,7 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: iPod
-        NSSupportsLiveActivities: true
-        UIBackgroundModes: [audio]
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         CFBundleURLTypes:
           - CFBundleURLSchemes: [podipod]
-  PodLive:
-    type: app-extension
-    platform: iOS
-    deploymentTarget: "17.0"
-    sources: [Live, Shared]
-    settings:
-      SWIFT_VERSION: "5.0"
-      PRODUCT_BUNDLE_IDENTIFIER: com.personal.Pod.live
-    info:
-      path: Live-Info.plist
-      properties:
-        CFBundleDisplayName: iPod
-        NSExtension:
-          NSExtensionPointIdentifier: com.apple.widgetkit-extension

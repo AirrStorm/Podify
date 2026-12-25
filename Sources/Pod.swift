@@ -3,11 +3,10 @@ import PhotosUI
 import AuthenticationServices
 import CryptoKit
 import AudioToolbox
-import ActivityKit
 import AVFoundation
 
 @main struct PodApp: App {
-    init() { PodRemote.run = { await Model.shared.remote($0) }; URLCache.shared = URLCache(memoryCapacity: 50_000_000, diskCapacity: 300_000_000) }
+    init() { URLCache.shared = URLCache(memoryCapacity: 50_000_000, diskCapacity: 300_000_000) }
     var body: some Scene { WindowGroup { PodView() } }
 }
 
@@ -81,78 +80,7 @@ struct NeedSpotify: Error {}
     private let store = UserDefaults.standard
 
     static let shared = Model()
-    private var sent: PodAttributes.ContentState?
-    private var silence: AVAudioPlayer?
-    private var watcher: Task<Void, Never>?
-    /// A silent sound stops iOS pausing the app, so it can keep checking what Spotify is playing
-    func stayAwake() {
-        guard store.object(forKey: "awake") as? Bool ?? true, loggedIn, watcher == nil, !Activity<PodAttributes>.activities.isEmpty else { return }
-        let audio = AVAudioSession.sharedInstance()
-        try? audio.setCategory(.playback, options: .mixWithOthers)
-        try? audio.setActive(true)
-        silence = try? AVAudioPlayer(data: Model.quiet)
-        silence?.numberOfLoops = -1
-        silence?.play()
-        watcher = Task {
-            var idle = 0
-            // gives up after about 10 minutes without music, to save battery
-            while !Task.isCancelled && idle < 150 {
-                if silence?.isPlaying == false { silence?.play() }
-                await refresh()
-                idle = track.playing ? 0 : idle + 1
-                try? await Task.sleep(for: .seconds(4))
-            }
-            if !Task.isCancelled { silence?.stop() }
-        }
-    }
-    func rest() { watcher?.cancel(); watcher = nil; silence?.stop() }
-    /// One second of silence as a WAV file
-    static let quiet: Data = {
-        func number(_ value: Int, _ bytes: Int) -> [UInt8] { (0..<bytes).map { UInt8((value >> ($0 * 8)) & 255) } }
-        var wav: [UInt8] = Array("RIFF".utf8) + number(8036, 4) + Array("WAVEfmt ".utf8) + number(16, 4)
-        wav += number(1, 2) + number(1, 2) + number(8000, 4) + number(8000, 4) + number(1, 2) + number(8, 2)
-        wav += Array("data".utf8) + number(8000, 4) + [UInt8](repeating: 128, count: 8000)
-        return Data(wav)
-    }()
-    private var thumb: (url: String, data: Data?) = ("", nil)
     @Published var skipped: Set<String> = []
-    /// Tiny cover for the island, which only accepts about 4 KB of data in total
-    private func smallCover() async -> Data? {
-        if thumb.url == track.art { return thumb.data }
-        let wanted = track.art
-        guard let url = URL(string: wanted), let (data, _) = try? await URLSession.shared.data(from: url), let image = UIImage(data: data) else { return nil }
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        var result: Data?
-        for side in [64.0, 48.0, 36.0] {
-            let small = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).jpegData(withCompressionQuality: 0.45) { _ in
-                image.draw(in: CGRect(x: 0, y: 0, width: side, height: side))
-            }
-            if small.count < 2300 { result = small; break }
-        }
-        thumb = (wanted, result)
-        return result
-    }
-    func remote(_ what: String) async {
-        await refresh()
-        if what == "toggle" { await playPause() } else { await command(what, "POST") }
-    }
-    func updateIsland() async {
-        let live = Activity<PodAttributes>.activities.first
-        guard store.object(forKey: "island") as? Bool ?? true else { await live?.end(nil, dismissalPolicy: .immediate); return }
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        UIColor(themes[store.integer(forKey: "screenTheme") % themes.count].accent).getRed(&r, green: &g, blue: &b, alpha: &a)
-        let start = track.stamp.addingTimeInterval(-track.position / 1000)
-        let state = PodAttributes.ContentState(title: String(track.name.prefix(80)), artist: String(track.artist.prefix(60)), playing: track.playing,
-            start: start, end: start.addingTimeInterval(track.duration / 1000), tint: [r, g, b].map { Double($0) }, art: await smallCover())
-        let content = ActivityContent(state: state, staleDate: state.playing ? state.end.addingTimeInterval(5) : nil)
-        if let live {
-            if state != sent { await live.update(content); sent = state }
-        } else if track.playing && UIApplication.shared.applicationState == .active {
-            _ = try? Activity.request(attributes: PodAttributes(), content: content)
-            sent = state
-        }
-    }
     override init() { super.init(); stack = [home()] }
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first ?? ASPresentationAnchor()
@@ -391,7 +319,6 @@ struct NeedSpotify: Error {}
         if mix != shuffling { shuffling = mix }
         if again != repeating { repeating = again }
         if new.playing, skipped.remove(new.uri) != nil { await command("next", "POST"); return }
-        await updateIsland()
         await loadLyrics()
         await matchCover()
     }
@@ -578,17 +505,7 @@ struct PodView: View {
             Button("Search") { Task { await model.search(words) } }
             Button("Cancel", role: .cancel) {}
         }
-        .onChange(of: phase) {
-            let inDoom = model.stack.last?.kind == .doom
-            if phase == .active {
-                model.rest()
-                if inDoom { DoomEngine.shared.start() }
-                Task { await model.resume(); await model.refresh() }
-            } else {
-                if inDoom { DoomEngine.shared.stop() }
-                model.stayAwake()
-            }
-        }
+        .onChange(of: phase) { if phase == .active { Task { await model.resume(); await model.refresh() } } }
         .onAppear { UIDevice.current.isBatteryMonitoringEnabled = true }
         .onReceive(timer) { _ in if phase == .active { Task { await model.refresh() } } }
     }
@@ -864,8 +781,6 @@ struct Customise: View {
     @AppStorage("flow") private var coverFlow = true
     @AppStorage("darkWheel") private var flipWheel = false
     @AppStorage("clicks") private var clicks = true
-    @AppStorage("island") private var island = true
-    @AppStorage("awake") private var awake = true
     @AppStorage("name") private var name = "iPod"
     @State private var picked: PhotosPickerItem?
     @State private var previewing = false
@@ -910,8 +825,6 @@ struct Customise: View {
                     }
                     Toggle("Cover Flow", isOn: $coverFlow)
                     Toggle("Click sounds", isOn: $clicks)
-                    Toggle("Dynamic Island", isOn: $island)
-                    Toggle("Update in background", isOn: $awake)
                 }
             }
             .navigationTitle("Customise")
