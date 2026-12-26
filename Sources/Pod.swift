@@ -10,11 +10,11 @@ import AVFoundation
     var body: some Scene { WindowGroup { PodView() } }
 }
 
-struct Row { var title: String; var art: String? = nil; var pin: String? = nil; var uri: String? = nil; var order = 0; var action: () async -> Void = {} }
-struct Screen { enum Kind { case list, flow, now, brick, doom }; var title: String; var kind = Kind.list; var rows: [Row] = []; var index = 0 }
+struct Row { var title: String; var art: String? = nil; var pin: String? = nil; var uri: String? = nil; var order = 0; var sub: String? = nil; var action: () async -> Void = {} }
+struct Screen { enum Kind { case list, flow, now, brick, doom, discs }; var title: String; var kind = Kind.list; var rows: [Row] = []; var index = 0 }
 struct Track { var name = "Nothing playing", artist = "", art = "", position = 0.0, duration = 1.0, playing = false, album = "", stamp = Date(), uri = ""
     var live: Double { playing ? min(duration, position + Date().timeIntervalSince(stamp) * 1000) : position } }
-struct PodError: LocalizedError { var errorDescription: String? }
+struct PodError: LocalizedError { var errorDescription: String?; var status = 0 }
 typealias JSON = [String: Any]
 
 let redirect = "podipod://callback"
@@ -70,9 +70,14 @@ let presets = [Preset(name: "Classic Silver", shell: "Silver", screen: "Classic"
 struct NeedSpotify: Error {}
 
 @MainActor final class Model: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
-    @Published var stack: [Screen] = []
+    var forward = true
+    @Published var stack: [Screen] = [] { didSet { if stack.count != oldValue.count { forward = stack.count > oldValue.count } } }
     @Published var track = Track()
-    @Published var message = ""
+    @Published var message = "" { didSet {
+        let shown = message
+        if !shown.isEmpty { Task { try? await Task.sleep(for: .seconds(3)); if message == shown { message = "" } } }
+    } }
+    private var memo: [String: (at: Date, json: JSON)] = [:], blocked = Date.distantPast
     @Published var loggedIn = UserDefaults.standard.string(forKey: "refresh") != nil
     @Published var photo: UIImage? = UIImage(contentsOfFile: Model.photoURL.path)
     static let photoURL = URL.documentsDirectory.appending(path: "bg.jpg")
@@ -95,7 +100,7 @@ struct NeedSpotify: Error {}
         var url = URLComponents(string: "https://accounts.spotify.com/authorize")!
         url.queryItems = ["client_id": store.string(forKey: "client")!, "response_type": "code", "redirect_uri": redirect,
             "code_challenge_method": "S256", "code_challenge": challenge,
-            "scope": "user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative user-library-read"]
+            "scope": "user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative user-library-read user-follow-read"]
             .map { URLQueryItem(name: $0.key, value: $0.value) }
         session = ASWebAuthenticationSession(url: url.url!, callbackURLScheme: "podipod") { back, _ in
             guard let back, let code = URLComponents(url: back, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "code" })?.value else { return }
@@ -121,10 +126,12 @@ struct NeedSpotify: Error {}
         expires = Date().addingTimeInterval((json["expires_in"] as? Double ?? 3600) - 60)
         if let r = json["refresh_token"] as? String { store.set(r, forKey: "refresh") }
     }
-    func logout() { store.removeObject(forKey: "refresh"); access = ""; expires = .distantPast; loggedIn = false; stack = [home()] }
+    func logout() { memo = [:]; store.removeObject(forKey: "device"); store.removeObject(forKey: "refresh"); access = ""; expires = .distantPast; loggedIn = false; stack = [home()] }
 
     // MARK: Web API
     @discardableResult func api(_ path: String, _ method: String = "GET", body: JSON? = nil) async throws -> JSON {
+        let remember = method == "GET" && !path.contains("/me/player")
+        if remember, let hit = memo[path], Date().timeIntervalSince(hit.at) < 600 { return hit.json }
         if Date() > expires {
             do { try await grant(["grant_type": "refresh_token", "refresh_token": store.string(forKey: "refresh") ?? ""]) }
             catch is URLError {}
@@ -146,7 +153,9 @@ struct NeedSpotify: Error {}
             data = saved; status = 200
         }
         let json = (try? JSONSerialization.jsonObject(with: data)) as? JSON ?? [:]
-        if status >= 400 { throw PodError(errorDescription: (json["error"] as? JSON)?["message"] as? String ?? "Spotify error \(status)") }
+        if status == 429 { blocked = Date().addingTimeInterval(15) }
+        if status >= 400 { throw PodError(errorDescription: (json["error"] as? JSON)?["message"] as? String ?? "Spotify error \(status)", status: status) }
+        if remember { memo[path] = (Date(), json) }
         return json
     }
     @Published var pins = Set(UserDefaults.standard.stringArray(forKey: "pins") ?? [])
@@ -174,11 +183,12 @@ struct NeedSpotify: Error {}
     }
     func announce(_ path: String) {
         let known = [("queue", "Added to queue", "text.badge.plus"), ("shuffle?state=true", "Shuffle on", "shuffle"), ("shuffle?state=false", "Shuffle off", "shuffle"),
-            ("repeat?state=context", "Repeat on", "repeat"), ("repeat?state=off", "Repeat off", "repeat")]
+            ("repeat?state=track", "Repeating this song", "repeat.1"), ("repeat?state=off", "Repeat off", "repeat")]
         if let k = known.first(where: { path.hasPrefix($0.0) }) { flash(k.1, k.2) }
     }
     func centreClick() {
         if stack.last?.kind == .brick { brick.serve += 1; return }
+        if stack.last?.kind == .discs { discs.turns += 1; return }
         if let waiting = click {
             waiting.cancel(); click = nil
             showNow(); flash("Now Playing", "music.note")
@@ -259,22 +269,21 @@ struct NeedSpotify: Error {}
     @Published var customising = false
     @Published var searching = false
     let brick = BrickInput()
+    let discs = DiscInput()
     func playPause() async { await command(track.playing ? "pause" : "play") }
     func search(_ words: String) async {
         let q = words.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
         do {
-            let found = (try await api("/search?type=track&limit=10&q=\(q)")["tracks"] as? JSON)?["items"] as? [JSON] ?? []
-            let rows = found.compactMap { t -> Row? in
-                guard let uri = t["uri"] as? String else { return nil }
-                return Row(title: "\(t["name"] as? String ?? "") – \((t["artists"] as? [JSON])?.first?["name"] as? String ?? "")", uri: uri) { await self.play(["uris": [uri]]) }
-            }
+            let found = try await api("/search?type=artist,track&limit=8&q=\(q)")
+            func items(_ key: String) -> [JSON] { (found[key] as? JSON)?["items"] as? [JSON] ?? [] }
+            let rows = items("artists").prefix(2).compactMap { artistRow($0) } + items("tracks").compactMap { songRow($0) }
             push(Screen(title: "Results", rows: rows.isEmpty ? [Row(title: "Nothing found")] : rows))
         } catch { message = error.localizedDescription }
     }
     func upNext() async {
         do {
             let queue = try await api("/me/player/queue")["queue"] as? [JSON] ?? []
-            let rows = queue.map { Row(title: $0["name"] as? String ?? "", uri: $0["uri"] as? String) }
+            let rows = queue.compactMap { songRow($0) {} }
             push(Screen(title: "Up Next", rows: rows.isEmpty ? [Row(title: "Queue is empty")] : rows))
         } catch { message = error.localizedDescription }
     }
@@ -282,40 +291,54 @@ struct NeedSpotify: Error {}
     func phone() async throws -> String {
         let devices = try await api("/me/player/devices")["devices"] as? [JSON] ?? []
         let phones = devices.filter { $0["type"] as? String == "Smartphone" }
-        if let id = (phones.first { $0["is_active"] as? Bool == true } ?? phones.first)?["id"] as? String { return id }
+        if let id = (phones.first { $0["is_active"] as? Bool == true } ?? phones.first)?["id"] as? String { store.set(id, forKey: "device"); return id }
+        // the phone often drops off the list while idle but still answers to its last id
+        if let last = store.string(forKey: "device") { return last }
         throw NeedSpotify()
     }
+    private func setPlaying(_ on: Bool) {
+        var t = track
+        t.position = t.live; t.stamp = Date(); t.playing = on
+        track = t
+    }
     @discardableResult func command(_ path: String, _ method: String = "PUT", body: JSON? = nil, retry: Bool = false) async -> Bool {
-        for attempt in 1...(retry ? 6 : 1) {
+        if path == "pause" { setPlaying(false) } else if path == "play" && body == nil { setPlaying(true) }
+        for attempt in 1...(retry ? 6 : 2) {
             do {
                 let id = try await phone()
                 try await api("/me/player/\(path)\(path.contains("?") ? "&" : "?")device_id=\(id)", method, body: body)
                 message = ""
                 announce(path)
-                try? await Task.sleep(for: .milliseconds(500))
-                await refresh()
+                Task { try? await Task.sleep(for: .milliseconds(400)); await refresh() }
                 return true
-            } catch is NeedSpotify {
-                if retry { try? await Task.sleep(for: .seconds(1)); if attempt == 6 { message = "Spotify isn't ready. Try again" }; continue }
-                pending = {
-                    if await self.command(path, method, body: body, retry: true), path == "play" { self.showNow() }
-                }
-                message = "Tap ◀ iPod (top left) to return"
-                if let url = URL(string: "spotify:") { _ = await UIApplication.shared.open(url) }
+            } catch let e as PodError where e.status == 404 {
+                store.removeObject(forKey: "device")
+                if retry { try? await Task.sleep(for: .seconds(1)) }
+            } catch let e as PodError where e.errorDescription?.contains("Restriction") == true {
+                await refresh()
                 return false
-            } catch { message = error.localizedDescription; return false }
+            } catch is NeedSpotify {
+                if !retry { break }
+                try? await Task.sleep(for: .seconds(1))
+            } catch { message = error.localizedDescription; await refresh(); return false }
+            _ = attempt
         }
+        if retry { message = "Spotify isn't ready. Try again"; return false }
+        pending = { if await self.command(path, method, body: body, retry: true), path == "play" { self.showNow() } }
+        message = "Tap ◀ iPod (top left) to return"
+        if let url = URL(string: "spotify:") { _ = await UIApplication.shared.open(url) }
         return false
     }
     func resume() async { if let p = pending { pending = nil; await p() } }
     func showNow() { if stack.last?.kind != .now { push(Screen(title: "Now Playing", kind: .now)) } }
     func refresh() async {
-        guard loggedIn, let json = try? await api("/me/player"), let item = json["item"] as? JSON else { return }
+        guard loggedIn, Date() > blocked, let json = try? await api("/me/player") else { return }
+        guard let item = json["item"] as? JSON else { if track.playing { setPlaying(false) }; return }
         let new = Track(name: item["name"] as? String ?? "", artist: (item["artists"] as? [JSON])?.first?["name"] as? String ?? "",
                       art: cover(item["album"] as? JSON) ?? "", position: json["progress_ms"] as? Double ?? 0,
                       duration: item["duration_ms"] as? Double ?? 1, playing: json["is_playing"] as? Bool ?? false, album: (item["album"] as? JSON)?["name"] as? String ?? "", uri: item["uri"] as? String ?? "")
         if new.name != track.name || new.playing != track.playing || new.art != track.art || abs(new.live - track.live) > 1500 { track = new }
-        let mix = json["shuffle_state"] as? Bool ?? false, again = (json["repeat_state"] as? String ?? "off") != "off"
+        let mix = json["shuffle_state"] as? Bool ?? false, again = json["repeat_state"] as? String == "track"
         if mix != shuffling { shuffling = mix }
         if again != repeating { repeating = again }
         if new.playing, skipped.remove(new.uri) != nil { await command("next", "POST"); return }
@@ -339,16 +362,62 @@ struct NeedSpotify: Error {}
         } catch { message = error.localizedDescription }
     }
     var flowKind: Screen.Kind { (UserDefaults.standard.object(forKey: "flow") as? Bool ?? true) ? .flow : .list }
-    func albums() async {
-        await load("Albums", "/me/albums?limit=50", kind: flowKind) { item in
-            guard let a = item["album"] as? JSON, let id = a["id"] as? String, let uri = a["uri"] as? String, let name = a["name"] as? String else { return nil }
-            return Row(title: name, art: self.cover(a)) {
-                await self.load(name, "/albums/\(id)/tracks?limit=50") { t in
-                    guard let track = t["uri"] as? String else { return nil }
-                    return Row(title: t["name"] as? String ?? "", uri: track) { await self.play(["context_uri": uri, "offset": ["uri": track]]) }
-                }
+    func albumRow(_ a: JSON) -> Row? {
+        guard let id = a["id"] as? String, let uri = a["uri"] as? String, let name = a["name"] as? String else { return nil }
+        return Row(title: name, art: cover(a)) {
+            await self.load(name, "/albums/\(id)/tracks?limit=50") { t in
+                guard let track = t["uri"] as? String else { return nil }
+                return Row(title: t["name"] as? String ?? "", uri: track) { await self.play(["context_uri": uri, "offset": ["uri": track]]) }
             }
         }
+    }
+    func albums() async {
+        await load("Albums", "/me/albums?limit=50", kind: flowKind) { ($0["album"] as? JSON).flatMap { self.albumRow($0) } }
+    }
+    func options() -> Screen {
+        Screen(title: "Options", rows: [
+            Row(title: "Shuffle") { let on = !self.shuffling; if await self.command("shuffle?state=\(on)") { self.shuffling = on } },
+            Row(title: "Repeat Song") { let on = !self.repeating; if await self.command("repeat?state=\(on ? "track" : "off")") { self.repeating = on } },
+            Row(title: "View Queue") { await self.upNext() }])
+    }
+    func artistRow(_ a: JSON) -> Row? {
+        guard let id = a["id"] as? String, let uri = a["uri"] as? String, let name = a["name"] as? String else { return nil }
+        return Row(title: name, art: cover(a), sub: "Artist") {
+            self.push(Screen(title: name, rows: [
+                Row(title: "Play") { await self.command("shuffle?state=false"); await self.play(["context_uri": uri]) },
+                Row(title: "Shuffle Play") { await self.command("shuffle?state=true"); await self.play(["context_uri": uri]) },
+                Row(title: "Popular Songs") { await self.popular(id, name) },
+                Row(title: "Albums and Singles") {
+                    await self.load(name, "/artists/\(id)/albums?include_groups=album,single&limit=10", kind: self.flowKind) { self.albumRow($0) }
+                }]))
+        }
+    }
+    func artists() async {
+        do {
+            var rows: [Row] = [], next: String? = "/me/following?type=artist&limit=50"
+            while let p = next, rows.count < 200 {
+                let page = try await api(p)["artists"] as? JSON ?? [:]
+                rows += (page["items"] as? [JSON] ?? []).compactMap { artistRow($0) }
+                next = page["next"] as? String
+            }
+            push(Screen(title: "Artists", kind: flowKind, rows: rows.isEmpty ? [Row(title: "No followed artists")] : rows))
+        } catch let e as PodError where e.status == 403 { message = "Log out and log in again" }
+        catch { message = error.localizedDescription }
+    }
+    func songRow(_ t: JSON, _ action: (() async -> Void)? = nil) -> Row? {
+        guard let uri = t["uri"] as? String else { return nil }
+        return Row(title: t["name"] as? String ?? "", art: cover(t["album"] as? JSON), uri: uri,
+                   sub: (t["artists"] as? [JSON])?.first?["name"] as? String ?? "", action: action ?? { await self.play(["uris": [uri]]) })
+    }
+    func popular(_ id: String, _ name: String) async {
+        let q = "artist:\"\(name)\"".addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+        do {
+            let found = (try await api("/search?type=track&limit=10&q=\(q)")["tracks"] as? JSON)?["items"] as? [JSON] ?? []
+            let own = found.filter { t in (t["artists"] as? [JSON] ?? []).contains { $0["id"] as? String == id } }
+            let uris = own.compactMap { $0["uri"] as? String }
+            let rows = own.compactMap { t in songRow(t) { await self.play(["uris": Array(uris.drop { $0 != t["uri"] as? String })]) } }
+            push(Screen(title: "Popular", rows: rows.isEmpty ? [Row(title: "Nothing found")] : rows))
+        } catch { message = error.localizedDescription }
     }
     func playlists() async {
         await load("Playlists", "/me/playlists?limit=50", kind: flowKind) { p in
@@ -382,19 +451,13 @@ struct NeedSpotify: Error {}
         Screen(title: "Pod", rows: [
             Row(title: "Playlists") { await self.playlists() },
             Row(title: "Liked Songs") { await self.liked() },
+            Row(title: "Artists") { await self.artists() },
             Row(title: "Albums") { await self.albums() },
             Row(title: "Search") { self.searching = true },
+            Row(title: "Disc Drop") { self.push(Screen(title: "Disc Drop", kind: .discs)) },
             Row(title: "Brick") { self.brick.paddle = 0.5; self.push(Screen(title: "Brick", kind: .brick)) },
             Row(title: "Doom") { self.push(Screen(title: "Doom", kind: .doom)) },
             Row(title: "Customise") { self.customising = true },
-            Row(title: "Shuffle") {
-                let on = !self.shuffling
-                if await self.command("shuffle?state=\(on)") { self.shuffling = on }
-            },
-            Row(title: "Repeat") {
-                let on = !self.repeating
-                if await self.command("repeat?state=\(on ? "context" : "off")") { self.repeating = on }
-            },
             Row(title: "Now Playing") { self.push(Screen(title: "Now Playing", kind: .now)) },
             Row(title: "Log Out") { self.logout() }])
     }
@@ -402,6 +465,7 @@ struct NeedSpotify: Error {}
     // MARK: Wheel
     func scroll(_ step: Int) {
         let top = stack.count - 1
+        if stack[top].kind == .discs { discs.shift += step; return }
         if stack[top].kind == .brick { brick.move(Double(step) * 0.09); return }
         if stack[top].kind == .now {
             track.position = min(track.duration, max(0, track.live + Double(step) * 5000)); track.stamp = Date()
@@ -421,12 +485,17 @@ struct NeedSpotify: Error {}
     }
     func press(_ button: String) async {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if stack.last?.kind == .discs && button != "mid" && button != "menu" {
+            if button == "next" { discs.shift += 1 } else if button == "prev" { discs.shift -= 1 } else { discs.drops += 1 }
+            return
+        }
         switch button {
         case "mid": centreClick()
         case "menu": if stack.count > 1 { stack.removeLast() }
         case "next": await command("next", "POST")
         case "prev": await command("previous", "POST")
-        default: if stack.last?.title == "Up Next" { stack.removeLast() } else { await upNext() }
+        default:
+            if stack.last?.title == "Options" || stack.last?.title == "Up Next" { stack.removeLast() } else { push(options()) }
         }
     }
 }
@@ -451,7 +520,7 @@ struct PodView: View {
         return chosen.name == "Match Cover" ? model.coverTheme : chosen
     }
     private var shell: Case { cases[body_ % cases.count] }
-    private let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
+    private let timer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -522,6 +591,8 @@ struct PodView: View {
         } else if let s = model.stack.last {
             VStack(spacing: 0) {
                 if s.kind != .doom { status(model.stack.count == 1 ? name : s.title) }
+                ZStack {
+                    VStack(spacing: 0) {
                 switch s.kind {
                 case .list:
                     if model.stack.count == 1 {
@@ -535,12 +606,21 @@ struct PodView: View {
                 case .now: now
                 case .brick: Brick(input: model.brick)
                 case .doom: DoomView()
+                    case .discs: DiscDrop(input: model.discs)
                 }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .id(model.stack.count)
+                    .transition(.push(from: model.forward ? .trailing : .leading))
+                }
+                .clipped()
+                .animation(.easeInOut(duration: 0.22), value: model.stack.count)
             }
         }
     }
     private func status(_ title: String) -> some View {
         let level = UIDevice.current.batteryLevel
+        let charging = UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full
         return HStack {
             TimelineView(.everyMinute) { c in Text(c.date.formatted(date: .omitted, time: .shortened)) }
             Image(systemName: model.track.playing ? "play.fill" : "pause.fill").foregroundStyle(.blue)
@@ -548,7 +628,8 @@ struct PodView: View {
             Text(model.message.isEmpty ? title : model.message).lineLimit(2).multilineTextAlignment(.center)
             Spacer()
             Text("\(Int(max(0, level) * 100))%")
-            Image(systemName: level > 0.6 ? "battery.100percent" : level > 0.3 ? "battery.50percent" : "battery.25percent").foregroundStyle(.green)
+            Image(systemName: charging ? "battery.100percent.bolt" : level > 0.6 ? "battery.100percent" : level > 0.3 ? "battery.50percent" : "battery.25percent")
+                .foregroundStyle(charging ? Color.green : theme.fg.opacity(0.7))
         }
         .font(.footnote.bold()).padding(.horizontal, 8).frame(minHeight: 28)
         .background(theme.bar)
@@ -562,13 +643,17 @@ struct PodView: View {
                         let on = n == s.index
                         HStack {
                             if model.pins.contains(s.rows[n].pin ?? "") { Image(systemName: "pin.fill").font(.caption) }
+                            if on, s.rows[n].sub != nil { Art(url: s.rows[n].art ?? "").frame(width: 42, height: 42).clipShape(RoundedRectangle(cornerRadius: 3)) }
+                            VStack(alignment: .leading, spacing: 1) {
                             Text(s.rows[n].title).lineLimit(1).strikethrough(s.title == "Up Next" && model.skipped.contains(s.rows[n].uri ?? ""))
+                            if on, let sub = s.rows[n].sub { Text(sub).font(.system(size: 12, weight: .medium)).opacity(0.85).lineLimit(1) }
+                            }
                             Spacer()
-                            if s.rows[n].title == "Shuffle" && model.stack.count == 1 { Text(model.shuffling ? "On" : "Off") }
-                            else if s.rows[n].title == "Repeat" && model.stack.count == 1 { Text(model.repeating ? "On" : "Off") }
+                            if s.title == "Options" && s.rows[n].title == "Shuffle" { Text(model.shuffling ? "On" : "Off") }
+                            else if s.title == "Options" && s.rows[n].title == "Repeat Song" { Text(model.repeating ? "On" : "Off") }
                             else if on { Image(systemName: "chevron.right") }
                         }
-                        .font(.system(size: 16, weight: .bold)).padding(.horizontal, 8).frame(height: 32)
+                        .font(.system(size: 16, weight: .bold)).padding(.horizontal, 8).frame(height: on && s.rows[n].sub != nil ? 52 : 32)
                         .foregroundStyle(on ? Color.white : theme.fg)
                         .background { if on { shade(theme.accent.opacity(0.75), theme.accent) } }
                         .contentShape(Rectangle())
@@ -932,5 +1017,116 @@ struct Art: View {
             Art.cache.setObject(small, forKey: url as NSString)
             loaded = (url, small)
         }
+    }
+}
+
+final class DiscInput { var shift = 0, turns = 0, drops = 0 }
+
+struct DiscDrop: View {
+    let input: DiscInput
+    struct Cell: Hashable { var x: Int; var y: Int }
+    private static let shapes: [[Cell]] = [
+        [Cell(x: 0, y: 0), Cell(x: 1, y: 0)],
+        [Cell(x: 0, y: 0), Cell(x: 1, y: 0), Cell(x: 2, y: 0)],
+        [Cell(x: 0, y: 0), Cell(x: 1, y: 0), Cell(x: 0, y: 1)],
+        [Cell(x: 0, y: 0), Cell(x: 1, y: 1)],
+        [Cell(x: 0, y: 0)]]
+    private let wide = 7, tall = 11
+    @State private var filled: [Cell: Int] = [:]
+    @State private var piece: [Cell] = []
+    @State private var colour = 0
+    @State private var score = 0
+    @State private var over = false
+    @State private var ticks = 0
+    @State private var dragged = 0
+    @State private var sounds: DiscSounds?
+    @State private var timer = Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()
+    private let tints: [Color] = [.pink, .orange, .mint, .cyan, .purple]
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Canvas { g, size in
+                let side = size.height / Double(tall)
+                func disc(_ c: Cell, _ tint: Color) {
+                    let r = CGRect(x: Double(c.x) * side + 1, y: Double(c.y) * side + 1, width: side - 2, height: side - 2)
+                    g.fill(Path(ellipseIn: r), with: .color(Color(white: 0.16)))
+                    g.stroke(Path(ellipseIn: r.insetBy(dx: 2.5, dy: 2.5)), with: .color(.gray.opacity(0.5)), lineWidth: 0.7)
+                    g.fill(Path(ellipseIn: r.insetBy(dx: side * 0.28, dy: side * 0.28)), with: .color(tint))
+                }
+                g.fill(Path(CGRect(x: 0, y: 0, width: side * Double(wide), height: size.height)), with: .color(rgb(0x3A2A1E)))
+                for (c, t) in filled { disc(c, tints[t]) }
+                for c in piece { disc(c, tints[colour]) }
+            }
+            .aspectRatio(Double(wide) / Double(tall), contentMode: .fit)
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { v in
+                    let columns = Int(v.translation.width / 24)
+                    input.shift += columns - dragged; dragged = columns
+                }
+                .onEnded { v in
+                    if v.translation.height > 40 { input.drops += 1 }
+                    else if abs(v.translation.width) < 10 { input.turns += 1 }
+                    dragged = 0
+                })
+            VStack(spacing: 8) {
+                Text("ROWS").font(.caption.bold()).opacity(0.6)
+                Text("\(score)").font(.largeTitle.bold())
+                Text(over ? "Game over\nPress centre" : "Centre: turn\nBottom: drop").font(.caption).multilineTextAlignment(.center)
+            }.frame(width: 100)
+        }
+        .padding(8).frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.black).foregroundStyle(.white)
+        .onAppear { input.shift = 0; input.turns = 0; input.drops = 0; sounds = DiscSounds(); spawn(); sounds?.startMusic() }
+        .onDisappear { sounds?.stopMusic() }
+        .onReceive(timer) { _ in step() }
+    }
+    private func fits(_ cells: [Cell]) -> Bool { cells.allSatisfy { $0.x >= 0 && $0.x < wide && $0.y >= 0 && $0.y < tall && filled[$0] == nil } }
+    private func moved(_ x: Int, _ y: Int) -> Bool {
+        let next = piece.map { Cell(x: $0.x + x, y: $0.y + y) }
+        if !fits(next) { return false }
+        piece = next
+        return true
+    }
+    private func spawn() {
+        colour = Int.random(in: 0..<tints.count)
+        piece = DiscDrop.shapes.randomElement()!.map { Cell(x: $0.x + 2, y: $0.y) }
+        if !fits(piece) { over = true; piece = []; sounds?.stopMusic(); sounds?.play(.over) }
+    }
+    private func turn() {
+        let left = piece.map(\.x).min() ?? 0, top = piece.map(\.y).min() ?? 0
+        let high = (piece.map(\.y).max() ?? 0) - top
+        var next = piece.map { Cell(x: left + high - ($0.y - top), y: top + $0.x - left) }
+        for nudge in [0, -1, -2] {
+            let shifted = next.map { Cell(x: $0.x + nudge, y: $0.y) }
+            if fits(shifted) { next = shifted; piece = next; return }
+        }
+    }
+    private func land() {
+        for c in piece { filled[c] = colour }
+        for row in 0..<tall where filled.keys.filter({ $0.y == row }).count == wide {
+            var kept: [Cell: Int] = [:]
+            for (c, t) in filled where c.y != row { kept[Cell(x: c.x, y: c.y < row ? c.y + 1 : c.y)] = t }
+            filled = kept; score += 1
+            sounds?.play(.clear)
+        }
+        spawn()
+    }
+    private func step() {
+        if over {
+            if input.turns > 0 { filled = [:]; score = 0; over = false; spawn(); sounds?.startMusic() }
+            input.shift = 0; input.turns = 0; input.drops = 0
+            return
+        }
+        while input.shift != 0 { let d = input.shift > 0 ? 1 : -1; input.shift -= d; if moved(d, 0) { sounds?.play(.move) } }
+        while input.turns > 0 { input.turns -= 1; turn(); sounds?.play(.turn) }
+        if input.drops > 0 {
+            input.drops = 0
+            while moved(0, 1) {}
+            sounds?.play(.drop)
+            land()
+            return
+        }
+        ticks += 1
+        if ticks >= max(5, 14 - score / 3) { ticks = 0; if !moved(0, 1) { land() } }
     }
 }
