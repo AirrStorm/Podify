@@ -167,6 +167,7 @@ struct NeedSpotify: Error {}
         guard stack[top].rows.indices.contains(index), let id = stack[top].rows[index].pin else { return }
         if pins.remove(id) == nil { pins.insert(id); flash("Pinned", "pin.fill") } else { flash("Unpinned", "pin.slash") }
         UserDefaults.standard.set(Array(pins), forKey: "pins")
+        if stack[top].title != "Playlists" && stack[top].title != "Artists" { return }
         stack[top].rows = pinnedFirst(stack[top].rows)
         stack[top].index = stack[top].rows.firstIndex { $0.pin == id } ?? 0
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -270,6 +271,7 @@ struct NeedSpotify: Error {}
     @Published var searching = false
     let brick = BrickInput()
     let discs = DiscInput()
+    private var lastMenu = Date.distantPast
     func playPause() async { await command(track.playing ? "pause" : "play") }
     func search(_ words: String) async {
         let q = words.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
@@ -382,7 +384,7 @@ struct NeedSpotify: Error {}
     }
     func artistRow(_ a: JSON) -> Row? {
         guard let id = a["id"] as? String, let uri = a["uri"] as? String, let name = a["name"] as? String else { return nil }
-        return Row(title: name, art: cover(a), sub: "Artist") {
+        return Row(title: name, art: cover(a), pin: id, sub: "Artist") {
             self.push(Screen(title: name, rows: [
                 Row(title: "Play") { await self.command("shuffle?state=false"); await self.play(["context_uri": uri]) },
                 Row(title: "Shuffle Play") { await self.command("shuffle?state=true"); await self.play(["context_uri": uri]) },
@@ -400,6 +402,8 @@ struct NeedSpotify: Error {}
                 rows += (page["items"] as? [JSON] ?? []).compactMap { artistRow($0) }
                 next = page["next"] as? String
             }
+            for i in rows.indices { rows[i].order = i }
+            rows = pinnedFirst(rows)
             push(Screen(title: "Artists", kind: flowKind, rows: rows.isEmpty ? [Row(title: "No followed artists")] : rows))
         } catch let e as PodError where e.status == 403 { message = "Log out and log in again" }
         catch { message = error.localizedDescription }
@@ -410,10 +414,18 @@ struct NeedSpotify: Error {}
                    sub: (t["artists"] as? [JSON])?.first?["name"] as? String ?? "", action: action ?? { await self.play(["uris": [uri]]) })
     }
     func popular(_ id: String, _ name: String) async {
-        let q = "artist:\"\(name)\"".addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
         do {
-            let found = (try await api("/search?type=track&limit=10&q=\(q)")["tracks"] as? JSON)?["items"] as? [JSON] ?? []
-            let own = found.filter { t in (t["artists"] as? [JSON] ?? []).contains { $0["id"] as? String == id } }
+            var own: [JSON] = [], seen = Set<String>()
+            for words in ["artist:\"\(name)\"", name] {
+                let q = words.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+                for offset in [0, 10, 20] where own.count < 20 {
+                    let found = (try await api("/search?type=track&limit=10&offset=\(offset)&q=\(q)")["tracks"] as? JSON)?["items"] as? [JSON] ?? []
+                    for t in found where (t["artists"] as? [JSON] ?? []).contains(where: { $0["id"] as? String == id }) {
+                        if seen.insert((t["name"] as? String ?? "").lowercased()).inserted { own.append(t) }
+                    }
+                    if found.count < 10 { break }
+                }
+            }
             let uris = own.compactMap { $0["uri"] as? String }
             let rows = own.compactMap { t in songRow(t) { await self.play(["uris": Array(uris.drop { $0 != t["uri"] as? String })]) } }
             push(Screen(title: "Popular", rows: rows.isEmpty ? [Row(title: "Nothing found")] : rows))
@@ -454,7 +466,7 @@ struct NeedSpotify: Error {}
             Row(title: "Artists") { await self.artists() },
             Row(title: "Albums") { await self.albums() },
             Row(title: "Search") { self.searching = true },
-            Row(title: "Disc Drop") { self.push(Screen(title: "Disc Drop", kind: .discs)) },
+            Row(title: "Block Drop") { self.push(Screen(title: "Block Drop", kind: .discs)) },
             Row(title: "Brick") { self.brick.paddle = 0.5; self.push(Screen(title: "Brick", kind: .brick)) },
             Row(title: "Doom") { self.push(Screen(title: "Doom", kind: .doom)) },
             Row(title: "Customise") { self.customising = true },
@@ -491,7 +503,10 @@ struct NeedSpotify: Error {}
         }
         switch button {
         case "mid": centreClick()
-        case "menu": if stack.count > 1 { stack.removeLast() }
+        case "menu":
+            if Date().timeIntervalSince(lastMenu) < 0.35 { stack = [stack[0]] }
+            else if stack.count > 1 { stack.removeLast() }
+            lastMenu = Date()
         case "next": await command("next", "POST")
         case "prev": await command("previous", "POST")
         default:
@@ -655,7 +670,8 @@ struct PodView: View {
                         }
                         .font(.system(size: 16, weight: .bold)).padding(.horizontal, 8).frame(height: on && s.rows[n].sub != nil ? 52 : 32)
                         .foregroundStyle(on ? Color.white : theme.fg)
-                        .background { if on { shade(theme.accent.opacity(0.75), theme.accent) } }
+                        .background { if on { shade(theme.accent.opacity(0.75), theme.accent).transition(.opacity) } }
+                        .animation(.easeOut(duration: 0.12), value: on)
                         .contentShape(Rectangle())
                         .onLongPressGesture { model.hold(n) }
                         .id(n)
@@ -744,6 +760,8 @@ struct PodView: View {
             HStack { Text(clock(position)); Spacer(); Text("-" + clock(max(0, t.duration - position))) }
                 .font(.caption.bold()).monospacedDigit()
         }
+        .id(t.uri).transition(.opacity)
+        .animation(.easeInOut(duration: 0.3), value: t.uri)
         .padding(12)
         .foregroundStyle(nowStyle == 4 ? Color.white : theme.fg)
         .background {
@@ -1029,7 +1047,6 @@ struct DiscDrop: View {
         [Cell(x: 0, y: 0), Cell(x: 1, y: 0)],
         [Cell(x: 0, y: 0), Cell(x: 1, y: 0), Cell(x: 2, y: 0)],
         [Cell(x: 0, y: 0), Cell(x: 1, y: 0), Cell(x: 0, y: 1)],
-        [Cell(x: 0, y: 0), Cell(x: 1, y: 1)],
         [Cell(x: 0, y: 0)]]
     private let wide = 7, tall = 11
     @State private var filled: [Cell: Int] = [:]
@@ -1041,21 +1058,26 @@ struct DiscDrop: View {
     @State private var dragged = 0
     @State private var sounds: DiscSounds?
     @State private var timer = Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()
-    private let tints: [Color] = [.pink, .orange, .mint, .cyan, .purple]
+    private let tints: [Color] = [rgb(0xE8842F), rgb(0x4F6BF5), rgb(0xE8CB42), rgb(0x6FCF3C), rgb(0xE85C77), rgb(0xB84DF5)]
 
     var body: some View {
         HStack(spacing: 14) {
             Canvas { g, size in
                 let side = size.height / Double(tall)
-                func disc(_ c: Cell, _ tint: Color) {
-                    let r = CGRect(x: Double(c.x) * side + 1, y: Double(c.y) * side + 1, width: side - 2, height: side - 2)
-                    g.fill(Path(ellipseIn: r), with: .color(Color(white: 0.16)))
-                    g.stroke(Path(ellipseIn: r.insetBy(dx: 2.5, dy: 2.5)), with: .color(.gray.opacity(0.5)), lineWidth: 0.7)
-                    g.fill(Path(ellipseIn: r.insetBy(dx: side * 0.28, dy: side * 0.28)), with: .color(tint))
+                func box(_ c: Cell) -> CGRect { CGRect(x: Double(c.x) * side + 0.5, y: Double(c.y) * side + 0.5, width: side - 1, height: side - 1) }
+                func block(_ c: Cell, _ tint: Color) {
+                    let r = box(c)
+                    g.fill(Path(roundedRect: r, cornerRadius: 3), with: .color(tint))
+                    g.fill(Path(CGRect(x: r.minX + 2, y: r.minY + 1, width: r.width - 4, height: 2)), with: .color(.white.opacity(0.45)))
+                    g.fill(Path(CGRect(x: r.minX + 1, y: r.maxY - 3.5, width: r.width - 2, height: 3)), with: .color(.black.opacity(0.35)))
                 }
-                g.fill(Path(CGRect(x: 0, y: 0, width: side * Double(wide), height: size.height)), with: .color(rgb(0x3A2A1E)))
-                for (c, t) in filled { disc(c, tints[t]) }
-                for c in piece { disc(c, tints[colour]) }
+                g.fill(Path(CGRect(x: 0, y: 0, width: side * Double(wide), height: size.height)), with: .color(rgb(0x131C66)))
+                for x in 0..<wide { for y in 0..<tall where (x + y) % 2 == 0 { g.fill(Path(box(Cell(x: x, y: y))), with: .color(.white.opacity(0.04))) } }
+                var drop = 0
+                while !piece.isEmpty && fits(piece.map { Cell(x: $0.x, y: $0.y + drop + 1) }) { drop += 1 }
+                for c in piece { g.fill(Path(roundedRect: box(Cell(x: c.x, y: c.y + drop)).insetBy(dx: 1, dy: 1), cornerRadius: 3), with: .color(tints[colour].opacity(0.25))) }
+                for (c, t) in filled { block(c, tints[t]) }
+                for c in piece { block(c, tints[colour]) }
             }
             .aspectRatio(Double(wide) / Double(tall), contentMode: .fit)
             .gesture(DragGesture(minimumDistance: 0)
