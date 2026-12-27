@@ -306,23 +306,33 @@ struct NeedSpotify: Error {}
             }
         }
     }
-    /// Plays the chosen song, followed by ones Last.fm thinks are like it
+    /// Plays the chosen song, followed by similar ones
     func playWithSimilar(_ t: JSON) async {
         guard let uri = t["uri"] as? String else { return }
         let name = t["name"] as? String ?? "", artist = (t["artists"] as? [JSON])?.first?["name"] as? String ?? ""
         flash("Finding similar songs", "sparkles")
         var uris = [uri], wanted: [String] = []
-        let key = (store.string(forKey: "lastfm") ?? "").trimmingCharacters(in: .whitespaces)
-        if !key.isEmpty {
-            var url = URLComponents(string: "https://ws.audioscrobbler.com/2.0/")!
-            url.queryItems = ["method": "track.getsimilar", "artist": artist, "track": name, "api_key": key, "format": "json", "limit": "12", "autocorrect": "1"]
-                .map { URLQueryItem(name: $0.key, value: $0.value) }
-            if let (data, _) = try? await URLSession.shared.data(from: url.url!), let json = (try? JSONSerialization.jsonObject(with: data)) as? JSON {
-                let tracks = (json["similartracks"] as? JSON)?["track"] as? [JSON] ?? []
-                wanted = tracks.map { "\($0["name"] as? String ?? "") \(($0["artist"] as? JSON)?["name"] as? String ?? "")" }
+        // Deezer: find the artist, then take top songs from them and from artists like them (no key needed)
+        func deezer(_ path: String) async -> [JSON] {
+            guard let url = URL(string: "https://api.deezer.com" + path), let (data, _) = try? await URLSession.shared.data(from: url),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? JSON else { return [] }
+            return json["data"] as? [JSON] ?? []
+        }
+        let q = artist.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+        if let found = await deezer("/search/artist?limit=1&q=\(q)").first, let id = found["id"] as? Int {
+            let related = await deezer("/artist/\(id)/related?limit=5").compactMap { $0["id"] as? Int }
+            if !related.isEmpty {
+                for other in [id] + related {
+                    for song in await deezer("/artist/\(other)/top?limit=8").shuffled().prefix(2) {
+                        let by = (song["artist"] as? JSON)?["name"] as? String ?? ""
+                        let title = song["title"] as? String ?? ""
+                        if title.lowercased() != name.lowercased() { wanted.append("\(title) \(by)") }
+                    }
+                }
+                wanted.shuffle()
             }
         }
-        // nothing from Last.fm: fall back to more by the same artist
+        // nothing from Deezer: fall back to more by the same artist
         let fallback = wanted.isEmpty
         if fallback { wanted = [artist] }
         for words in wanted.prefix(12) {

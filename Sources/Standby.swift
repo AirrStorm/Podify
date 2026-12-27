@@ -217,7 +217,6 @@ struct Standby: View {
 }
 
 struct StandbySettings: View {
-    @AppStorage("lastfm") private var lastfm = ""
     @AppStorage("sbLook") private var look = 0
     @AppStorage("sbStyle") private var style = 0
     @AppStorage("sbLabels") private var labels = false
@@ -243,9 +242,6 @@ struct StandbySettings: View {
                 Text("2 minutes").tag(120); Text("5 minutes").tag(300); Text("Never").tag(0)
             }
             if look == looks.count { custom }
-        }
-        Section("Similar songs") {
-            TextField("Last.fm API key", text: $lastfm).autocorrectionDisabled().textInputAutocapitalization(.never)
         }
     }
     @ViewBuilder private var custom: some View {
