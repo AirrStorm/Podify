@@ -58,10 +58,11 @@ struct Standby: View {
 
     var body: some View {
         GeometryReader { g in
-            let side = min(g.size.height - 16, g.size.width * 0.47)
+            let side = min(g.size.height * 0.72, g.size.width * 0.36)
             HStack(spacing: 24) {
                 picture(side).frame(width: side, height: side)
                     .overlay { if model.showLyrics { lyrics } }
+                    .frame(width: g.size.width * 0.43)
                 VStack(spacing: 8) {
                     top
                     Spacer(minLength: 0)
@@ -191,6 +192,14 @@ struct Standby: View {
                     }.padding(14).background(.black.opacity(0.35), in: Capsule())
                 }
             }.padding(18).frame(width: side, height: side * 0.72).background(model.cover3, in: RoundedRectangle(cornerRadius: 18))
+        } else if style == 0 {
+            // tilted with a reflection, like Classic on the iPod screen
+            VStack(spacing: 2) {
+                Art(url: model.track.art).frame(width: side * 0.82, height: side * 0.82)
+                Art(url: model.track.art).frame(width: side * 0.82, height: side * 0.82).scaleEffect(x: 1, y: -1)
+                    .mask(shade(.black.opacity(0.4), .clear))
+                    .frame(height: side * 0.2, alignment: .top).clipped()
+            }.rotation3DEffect(.degrees(14), axis: (x: 0, y: 1, z: 0))
         } else {
             Art(url: model.track.art).frame(width: style == 3 ? side : side * 0.9, height: style == 3 ? side : side * 0.9)
                 .clipShape(RoundedRectangle(cornerRadius: 14)).shadow(radius: 12)
@@ -226,6 +235,7 @@ struct StandbySettings: View {
     @AppStorage("sbButtons") private var buttons = 0xFFFFFF
     @AppStorage("sbText") private var text = 0xFFFFFF
     @AppStorage("sbBar") private var bar = 0xFFFFFF
+    @AppStorage("autoplay") private var autoplay = false
 
     var body: some View {
         Section("Standby Mode") {
@@ -242,6 +252,9 @@ struct StandbySettings: View {
                 Text("2 minutes").tag(120); Text("5 minutes").tag(300); Text("Never").tag(0)
             }
             if look == looks.count { custom }
+        }
+        Section("After a searched song") {
+            Toggle("Leave it to Spotify Autoplay", isOn: $autoplay)
         }
     }
     @ViewBuilder private var custom: some View {
