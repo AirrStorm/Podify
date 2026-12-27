@@ -7,12 +7,13 @@ import AVFoundation
 
 @main struct PodApp: App {
     init() { URLCache.shared = URLCache(memoryCapacity: 50_000_000, diskCapacity: 300_000_000) }
+    @UIApplicationDelegateAdaptor(Orientation.self) private var orientation
     var body: some Scene { WindowGroup { PodView() } }
 }
 
 struct Row { var title: String; var art: String? = nil; var pin: String? = nil; var uri: String? = nil; var order = 0; var sub: String? = nil; var action: () async -> Void = {} }
-struct Screen { enum Kind { case list, flow, now, brick, doom, discs }; var title: String; var kind = Kind.list; var rows: [Row] = []; var index = 0 }
-struct Track { var name = "Nothing playing", artist = "", art = "", position = 0.0, duration = 1.0, playing = false, album = "", stamp = Date(), uri = ""
+struct Screen { enum Kind { case list, flow, now, brick, doom, discs }; var title: String; var kind = Kind.list; var rows: [Row] = []; var index = 0; var header: String? = nil }
+struct Track { var name = "Nothing playing", artist = "", art = "", position = 0.0, duration = 1.0, playing = false, album = "", stamp = Date(), uri = "", artistID = ""
     var live: Double { playing ? min(duration, position + Date().timeIntervalSince(stamp) * 1000) : position } }
 struct PodError: LocalizedError { var errorDescription: String?; var status = 0 }
 typealias JSON = [String: Any]
@@ -100,7 +101,7 @@ struct NeedSpotify: Error {}
         var url = URLComponents(string: "https://accounts.spotify.com/authorize")!
         url.queryItems = ["client_id": store.string(forKey: "client")!, "response_type": "code", "redirect_uri": redirect,
             "code_challenge_method": "S256", "code_challenge": challenge,
-            "scope": "user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative user-library-read user-follow-read"]
+            "scope": "user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative user-library-read user-follow-read user-follow-modify user-library-modify playlist-modify-public playlist-modify-private user-read-currently-playing user-read-recently-played user-top-read user-read-playback-position"]
             .map { URLQueryItem(name: $0.key, value: $0.value) }
         session = ASWebAuthenticationSession(url: url.url!, callbackURLScheme: "podipod") { back, _ in
             guard let back, let code = URLComponents(url: back, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "code" })?.value else { return }
@@ -271,6 +272,68 @@ struct NeedSpotify: Error {}
     @Published var searching = false
     let brick = BrickInput()
     let discs = DiscInput()
+    @Published var standby = false
+    func goToArtist() async {
+        guard !track.artistID.isEmpty, let a = try? await api("/artists/\(track.artistID)"), let row = artistRow(a) else { message = "Play a song first"; return }
+        await row.action()
+    }
+    func follow(_ id: String) async {
+        guard !id.isEmpty else { message = "Play a song first"; return }
+        let uri = "spotify%3Aartist%3A\(id)"
+        do {
+            memo = memo.filter { !$0.key.contains("/me/following") }
+            let list = try await api("/me/following?type=artist&limit=50")["artists"] as? JSON
+            let following = (list?["items"] as? [JSON] ?? []).contains { $0["id"] as? String == id }
+            try await api("/me/library?uris=\(uri)", following ? "DELETE" : "PUT")
+            memo = memo.filter { !$0.key.contains("/me/following") }
+            flash(following ? "Unfollowed" : "Following", following ? "person.badge.minus" : "person.badge.plus")
+        } catch { message = error.localizedDescription }
+    }
+    func pickPlaylist() async {
+        let uri = track.uri
+        guard !uri.isEmpty else { message = "Play a song first"; return }
+        let me = (try? await api("/me"))?["id"] as? String
+        await load("Add to Playlist", "/me/playlists?limit=50") { p in
+            guard let id = p["id"] as? String, let name = p["name"] as? String,
+                  (p["owner"] as? JSON)?["id"] as? String == me || p["collaborative"] as? Bool == true else { return nil }
+            return Row(title: name, art: self.cover(p)) {
+                do {
+                    try await self.api("/playlists/\(id)/items", "POST", body: ["uris": [uri]])
+                    self.memo = self.memo.filter { !$0.key.contains("/playlists") }
+                    self.stack.removeLast()
+                    self.flash("Added to \(name)", "text.badge.plus")
+                } catch { self.message = error.localizedDescription }
+            }
+        }
+    }
+    /// Plays the chosen song, followed by ones Last.fm thinks are like it
+    func playWithSimilar(_ t: JSON) async {
+        guard let uri = t["uri"] as? String else { return }
+        let name = t["name"] as? String ?? "", artist = (t["artists"] as? [JSON])?.first?["name"] as? String ?? ""
+        flash("Finding similar songs", "sparkles")
+        var uris = [uri], wanted: [String] = []
+        let key = (store.string(forKey: "lastfm") ?? "").trimmingCharacters(in: .whitespaces)
+        if !key.isEmpty {
+            var url = URLComponents(string: "https://ws.audioscrobbler.com/2.0/")!
+            url.queryItems = ["method": "track.getsimilar", "artist": artist, "track": name, "api_key": key, "format": "json", "limit": "12", "autocorrect": "1"]
+                .map { URLQueryItem(name: $0.key, value: $0.value) }
+            if let (data, _) = try? await URLSession.shared.data(from: url.url!), let json = (try? JSONSerialization.jsonObject(with: data)) as? JSON {
+                let tracks = (json["similartracks"] as? JSON)?["track"] as? [JSON] ?? []
+                wanted = tracks.map { "\($0["name"] as? String ?? "") \(($0["artist"] as? JSON)?["name"] as? String ?? "")" }
+            }
+        }
+        // nothing from Last.fm: fall back to more by the same artist
+        let fallback = wanted.isEmpty
+        if fallback { wanted = [artist] }
+        for words in wanted.prefix(12) {
+            let q = words.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+            let result = try? await api("/search?type=track&limit=\(fallback ? 10 : 1)&q=\(q)")
+            for item in (result?["tracks"] as? JSON)?["items"] as? [JSON] ?? [] {
+                if let u = item["uri"] as? String, !uris.contains(u) { uris.append(u) }
+            }
+        }
+        await play(["uris": uris])
+    }
     private var lastMenu = Date.distantPast
     func playPause() async { await command(track.playing ? "pause" : "play") }
     func search(_ words: String) async {
@@ -338,7 +401,7 @@ struct NeedSpotify: Error {}
         guard let item = json["item"] as? JSON else { if track.playing { setPlaying(false) }; return }
         let new = Track(name: item["name"] as? String ?? "", artist: (item["artists"] as? [JSON])?.first?["name"] as? String ?? "",
                       art: cover(item["album"] as? JSON) ?? "", position: json["progress_ms"] as? Double ?? 0,
-                      duration: item["duration_ms"] as? Double ?? 1, playing: json["is_playing"] as? Bool ?? false, album: (item["album"] as? JSON)?["name"] as? String ?? "", uri: item["uri"] as? String ?? "")
+                      duration: item["duration_ms"] as? Double ?? 1, playing: json["is_playing"] as? Bool ?? false, album: (item["album"] as? JSON)?["name"] as? String ?? "", uri: item["uri"] as? String ?? "", artistID: (item["artists"] as? [JSON])?.first?["id"] as? String ?? "")
         if new.name != track.name || new.playing != track.playing || new.art != track.art || abs(new.live - track.live) > 1500 { track = new }
         let mix = json["shuffle_state"] as? Bool ?? false, again = json["repeat_state"] as? String == "track"
         if mix != shuffling { shuffling = mix }
@@ -380,7 +443,10 @@ struct NeedSpotify: Error {}
         Screen(title: "Options", rows: [
             Row(title: "Shuffle") { let on = !self.shuffling; if await self.command("shuffle?state=\(on)") { self.shuffling = on } },
             Row(title: "Repeat Song") { let on = !self.repeating; if await self.command("repeat?state=\(on ? "track" : "off")") { self.repeating = on } },
-            Row(title: "View Queue") { await self.upNext() }])
+            Row(title: "View Queue") { await self.upNext() },
+            Row(title: "Add to Playlist") { await self.pickPlaylist() },
+            Row(title: "Go to Artist") { await self.goToArtist() },
+            Row(title: "Follow Artist") { await self.follow(self.track.artistID) }])
     }
     func artistRow(_ a: JSON) -> Row? {
         guard let id = a["id"] as? String, let uri = a["uri"] as? String, let name = a["name"] as? String else { return nil }
@@ -388,10 +454,11 @@ struct NeedSpotify: Error {}
             self.push(Screen(title: name, rows: [
                 Row(title: "Play") { await self.command("shuffle?state=false"); await self.play(["context_uri": uri]) },
                 Row(title: "Shuffle Play") { await self.command("shuffle?state=true"); await self.play(["context_uri": uri]) },
+                Row(title: "Follow or Unfollow") { await self.follow(id) },
                 Row(title: "Popular Songs") { await self.popular(id, name) },
                 Row(title: "Albums and Singles") {
                     await self.load(name, "/artists/\(id)/albums?include_groups=album,single&limit=10", kind: self.flowKind) { self.albumRow($0) }
-                }]))
+                }], header: self.cover(a) ?? ""))
         }
     }
     func artists() async {
@@ -411,7 +478,7 @@ struct NeedSpotify: Error {}
     func songRow(_ t: JSON, _ action: (() async -> Void)? = nil) -> Row? {
         guard let uri = t["uri"] as? String else { return nil }
         return Row(title: t["name"] as? String ?? "", art: cover(t["album"] as? JSON), uri: uri,
-                   sub: (t["artists"] as? [JSON])?.first?["name"] as? String ?? "", action: action ?? { await self.play(["uris": [uri]]) })
+                   sub: (t["artists"] as? [JSON])?.first?["name"] as? String ?? "", action: action ?? { await self.playWithSimilar(t) })
     }
     func popular(_ id: String, _ name: String) async {
         do {
@@ -469,6 +536,7 @@ struct NeedSpotify: Error {}
             Row(title: "Block Drop") { self.push(Screen(title: "Block Drop", kind: .discs)) },
             Row(title: "Brick") { self.brick.paddle = 0.5; self.push(Screen(title: "Brick", kind: .brick)) },
             Row(title: "Doom") { self.push(Screen(title: "Doom", kind: .doom)) },
+            Row(title: "Standby Mode") { self.standby = true },
             Row(title: "Customise") { self.customising = true },
             Row(title: "Now Playing") { self.push(Screen(title: "Now Playing", kind: .now)) },
             Row(title: "Log Out") { self.logout() }])
@@ -579,6 +647,7 @@ struct PodView: View {
             }.ignoresSafeArea()
         }
         .statusBarHidden(true)
+        .fullScreenCover(isPresented: $model.standby) { Standby(model: model) }
         .sheet(isPresented: $model.customising) {
             Customise(model: model)
                 .presentationDetents([.fraction(0.48), .large])
@@ -651,6 +720,14 @@ struct PodView: View {
         .overlay(alignment: .bottom) { Color.gray.frame(height: 1) }
     }
     private func list(_ s: Screen) -> some View {
+        VStack(spacing: 0) {
+        if let picture = s.header {
+            HStack(spacing: 12) {
+                Art(url: picture).frame(width: 66, height: 66).clipShape(Circle())
+                Text(s.title).font(.title3.bold()).lineLimit(2)
+                Spacer()
+            }.padding(10).background(theme.accent.opacity(0.3))
+        }
         ScrollViewReader { proxy in
             ScrollView(showsIndicators: false) {
                 LazyVStack(spacing: 0) {
@@ -658,7 +735,7 @@ struct PodView: View {
                         let on = n == s.index
                         HStack {
                             if model.pins.contains(s.rows[n].pin ?? "") { Image(systemName: "pin.fill").font(.caption) }
-                            if on, s.rows[n].sub != nil { Art(url: s.rows[n].art ?? "").frame(width: 42, height: 42).clipShape(RoundedRectangle(cornerRadius: 3)) }
+                            if (on && s.rows[n].sub != nil) || s.title == "Add to Playlist" { Art(url: s.rows[n].art ?? "").frame(width: 42, height: 42).clipShape(RoundedRectangle(cornerRadius: 3)) }
                             VStack(alignment: .leading, spacing: 1) {
                             Text(s.rows[n].title).lineLimit(1).strikethrough(s.title == "Up Next" && model.skipped.contains(s.rows[n].uri ?? ""))
                             if on, let sub = s.rows[n].sub { Text(sub).font(.system(size: 12, weight: .medium)).opacity(0.85).lineLimit(1) }
@@ -668,7 +745,7 @@ struct PodView: View {
                             else if s.title == "Options" && s.rows[n].title == "Repeat Song" { Text(model.repeating ? "On" : "Off") }
                             else if on { Image(systemName: "chevron.right") }
                         }
-                        .font(.system(size: 16, weight: .bold)).padding(.horizontal, 8).frame(height: on && s.rows[n].sub != nil ? 52 : 32)
+                        .font(.system(size: 16, weight: .bold)).padding(.horizontal, 8).frame(height: s.title == "Add to Playlist" || (on && s.rows[n].sub != nil) ? 52 : 32)
                         .foregroundStyle(on ? Color.white : theme.fg)
                         .background { if on { shade(theme.accent.opacity(0.75), theme.accent).transition(.opacity) } }
                         .animation(.easeOut(duration: 0.12), value: on)
@@ -681,6 +758,7 @@ struct PodView: View {
             .onChange(of: s.index) { proxy.scrollTo(s.index) }
             .onAppear { proxy.scrollTo(s.index) }
         }.id(s.title)
+        }
     }
     private func art(_ url: String?, _ size: CGFloat) -> some View { Art(url: url ?? "").frame(width: size, height: size) }
     private func mirrored(_ url: String?, _ size: CGFloat) -> some View {
@@ -914,6 +992,7 @@ struct Customise: View {
                         }
                     }
                 }
+                StandbySettings()
                 Section("iPod") {
                     TextField("Name", text: $name)
                     Picker("Case", selection: $body_) { ForEach(cases.indices, id: \.self) { Text(cases[$0].name).tag($0) } }
